@@ -45,6 +45,21 @@ uint64_t InvalidationTracker::OwnedSharedMutex::Self() {
 static std::atomic<uint64_t> NestedNotificationSkips {0};
 static std::atomic<uint64_t> NestedNotificationSkipsReported {0};
 
+// section-skip-v1 madeira-bcd (tools/patch-fex-ios-section-skip.py): MADEIRA_FEX_SECTION_SKIP=1 turns on the skip for unmapped sections that
+// were never executable (InvalidateContainingSection). Exactly "1"; off otherwise. Read once.
+static bool SectionSkipEnabled() {
+  static const bool Enabled = [] {
+    const char* Env = getenv("MADEIRA_FEX_SECTION_SKIP");
+    const bool On = Env && Env[0] == '1' && !Env[1];
+    if (On) {
+      LogMan::Msg::EFmt("[iOS-xrem] madeira-bcd section-skip=1 (MADEIRA_FEX_SECTION_SKIP=1): an unmapped section that was never "
+                        "executable takes no invalidation");
+    }
+    return On;
+  }();
+  return Enabled;
+}
+
 #if !defined(ARCHITECTURE_arm64ec)
 InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX,
                                          const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads, uint64_t GuestBase)
@@ -70,6 +85,32 @@ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const s
 
     Address = BaseAddress + Info.RegionSize;
   }
+}
+
+// madeira-bcd: smc-host-granule v1: the SMC trap in host pages (tools/patch-fex-ios-smc-host-granule.py).
+#ifdef FEX_IOS_HOST
+static bool SMCHostGranuleEnabled() {
+  static const bool Enabled = [] {
+    const char* Env = getenv("MADEIRA_FEX_SMC_HOST_GRANULE");
+    const bool On = Env && Env[0] == '1' && !Env[1];
+    if (On) {
+      LogMan::Msg::EFmt("[smc-granule] madeira-bcd MADEIRA_FEX_SMC_HOST_GRANULE=1: the SMC write trap is armed, lifted and "
+                        "invalidated per 16 KB host page");
+    }
+    return On;
+  }();
+  return Enabled;
+}
+static uint64_t SMCGranuleMask() {
+  return SMCHostGranuleEnabled() ? ~uint64_t {0x3FFF} : static_cast<uint64_t>(FEXCore::Utils::FEX_PAGE_MASK);
+}
+#else
+static uint64_t SMCGranuleMask() {
+  return FEXCore::Utils::FEX_PAGE_MASK;
+}
+#endif
+static uint64_t SMCGranuleSize() {
+  return ~SMCGranuleMask() + 1;
 }
 
 static bool ProtHasExec(ULONG Prot) {
@@ -458,12 +499,49 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
     SectionSize += Info.RegionSize;
   }
 
-  InvalidateIntervalInternal(SectionBase, SectionSize);
+  /* section-skip-v1 madeira-bcd (tools/patch-fex-ios-section-skip.py, willfaust/FEX pull request #40 by Dragooon): with
+   * MADEIRA_FEX_SECTION_SKIP=1 a freed section that never was executable has nothing to invalidate. Nothing is compiled from a
+   * range outside XIntervals, and a range leaves XIntervals only after it is invalidated. A range that touches a sub-floor
+   * image's window (either of its two names, ml1207) takes the full path regardless. */
+  bool SkipInvalidation = false;
+  if (Free && SectionSkipEnabled()) {
+    // section-skip-v1 decision begin
+    bool Executable;
+    {
+      std::unique_lock Lock(IntervalsLock);
+      Executable = XIntervals.Intersect({SectionBase, SectionBase + SectionSize});
+    }
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+    {
+      const uint64_t End = SectionBase + SectionSize;
+      uint64_t Low, Real, WinSize;
+      for (int i = 0; !Executable && IosSubfloorEnum(i, &Low, &Real, &WinSize); i++) {
+        if (WinSize && ((SectionBase < Low + WinSize && End > Low) || (Real && SectionBase < Real + WinSize && End > Real))) {
+          Executable = true;
+        }
+      }
+    }
+#endif
+    SkipInvalidation = !Executable;
+    // section-skip-v1 decision end
+  }
+  if (!SkipInvalidation) {
+    InvalidateIntervalInternal(SectionBase, SectionSize);
+  }
 
   if (Free) {
     std::unique_lock Lock(IntervalsLock);
-    LogMan::Msg::EFmt("[iOS-xrem] via=section tracker={} {:#x}-{:#x}", static_cast<void*>(this),
-                      SectionBase, SectionBase + SectionSize);
+    if (SkipInvalidation) {
+      static std::atomic<uint32_t> DataUnmaps;
+      const auto N = DataUnmaps.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (N <= 8 || !(N & 1023)) {
+        LogMan::Msg::EFmt("[iOS-xrem] via=section-data #{} tracker={} {:#x}-{:#x}: never executable, no invalidation", N,
+                          static_cast<void*>(this), SectionBase, SectionBase + SectionSize);
+      }
+    } else {
+      LogMan::Msg::EFmt("[iOS-xrem] via=section tracker={} {:#x}-{:#x}", static_cast<void*>(this),
+                        SectionBase, SectionBase + SectionSize);
+    }
     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
     ForgetHotSMCPages(SectionBase, SectionBase + SectionSize);
@@ -549,7 +627,8 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
     {
       std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
 
-      InvalidateIntervalInternalLocked(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE);
+      // madeira-bcd: smc-host-granule v1: lifting the trap of one 4 KB page lifts it for its whole host page.
+      InvalidateIntervalInternalLocked(FaultAddress & SMCGranuleMask(), SMCGranuleSize());
 
       // Invalidate, then unprotect the faulting page with the compilation lock held to ensure that any racing invalidations are not dropped.
       ULONG TmpProt;
@@ -561,6 +640,29 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
     return true;
   }
   return false;
+}
+
+// BCD ReadFile 2026-12-16. A false result is a proven miss under the
+// same lock order as BeginUntrackedWriteLocked. Never wait on a probe.
+bool InvalidationTracker::HasRWXOverlap(uint64_t Address, uint64_t Size) {
+  if (!Address || !Size || IntervalsLock.HeldByThisThread()) {
+    return true;
+  }
+  const auto Mask = SMCGranuleMask();
+  if (Size > UINT64_MAX - Address || Address + Size > UINT64_MAX - ~Mask) {
+    return true;
+  }
+  const auto Begin = Address & Mask;
+  const auto End = (Address + Size + ~Mask) & Mask;
+  std::shared_lock Code(CTX.GetCodeInvalidationMutex(), std::try_to_lock);
+  if (!Code.owns_lock()) {
+    return true;
+  }
+  std::shared_lock Intervals(IntervalsLock, std::try_to_lock);
+  if (!Intervals.owns_lock()) {
+    return true;
+  }
+  return !SMCDetectionDisabled && RWXIntervals.Intersect({Begin, End});
 }
 
 bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t Size) {
@@ -577,9 +679,12 @@ bool InvalidationTracker::IsHotSMCPage(uint64_t Address) const {
   if (!Used) {
     return false;
   }
-  const auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
+  // madeira-bcd: smc-host-granule v1: a hot page keeps its whole host page writable, so the whole host page is hot.
+  const auto GranuleMask = SMCGranuleMask();
+  const auto Page = Address & GranuleMask;
   for (uint32_t i = 0; i < Used; ++i) {
-    if (HotPages[i].load(std::memory_order_acquire) == Page) {
+    const auto Hot = HotPages[i].load(std::memory_order_acquire);
+    if (Hot && (Hot & GranuleMask) == Page) {
       return true;
     }
   }
@@ -731,6 +836,48 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRangeLocke
 #else
 FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint64_t Address) {
   std::shared_lock Lock(IntervalsLock);
+#ifdef FEX_IOS_HOST
+  // turing-exec-recheck-v1: a live executable view of a data section can miss
+  // the ARM64EC image notification. Recover just the missing guest page.
+  static const bool Recheck = [] {
+    const auto* Value = std::getenv("MADEIRA_FEX_EXEC_RECHECK");
+    return Value && Value[0] == '1' && Value[1] == '\0';
+  }();
+  if (Recheck && !XIntervals.Query(Address).Enclosed) {
+    Lock.unlock();
+    bool Restored = false;
+    const auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
+    const auto PageSize = FEXCore::Utils::FEX_PAGE_SIZE;
+    {
+      std::unique_lock WriteLock(IntervalsLock);
+      if (!XIntervals.Query(Address).Enclosed && Page <= std::numeric_limits<uint64_t>::max() - PageSize) {
+        MEMORY_BASIC_INFORMATION Mem {};
+        // As in the WOW64 lookup, take this snapshot while serializing interval
+        // changes. Wine remains authoritative for commitment and protection.
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(Address), &Mem, sizeof(Mem)) == sizeof(Mem) &&
+            Mem.State == MEM_COMMIT && Mem.Type == MEM_MAPPED &&
+            !(Mem.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && ProtHasExec(Mem.Protect)) {
+          const auto Base = reinterpret_cast<uint64_t>(Mem.BaseAddress);
+          if (Page >= Base && Page - Base < Mem.RegionSize && Mem.RegionSize - (Page - Base) >= PageSize) {
+            const FEXCore::IntervalList<uint64_t>::Interval Span {Page, Page + PageSize};
+            XIntervals.Insert(Span);
+            if (ProtIsWritable(Mem.Protect)) {
+              RWXIntervals.Insert(Span);
+            }
+            Restored = true;
+          }
+        }
+      }
+    }
+    if (Restored) {
+      static std::atomic<uint32_t> Logged {0};
+      if (Logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+        LogMan::Msg::EFmt("[tc-exec-recheck] restored guest page {:#x}", Page);
+      }
+    }
+    Lock.lock();
+  }
+#endif
 #endif
   const auto XResult = XIntervals.Query(Address);
   if (!XResult.Enclosed) {
@@ -932,7 +1079,11 @@ void InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uin
 }
 
 bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t Size, bool ForWriteLocked) {
-  const auto End = Address + Size;
+  // madeira-bcd: smc-host-granule v1: the host protects 16 KB at a time; work on every host page the range touches.
+  const auto GranuleMask = SMCGranuleMask();
+  const auto End = (Address + Size + ~GranuleMask) & GranuleMask;
+  Address &= GranuleMask;
+  Size = End - Address;
   std::shared_lock Lock(IntervalsLock);
 
   if (SMCDetectionDisabled) {

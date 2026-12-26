@@ -21,6 +21,16 @@
 #include <mutex>
 
 namespace FEXCore {
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+extern bool BcdFold;
+#endif
+// A process-lifetime setting, established before the first compiled block.
+static inline uint64_t BcdLookupIndex(uint64_t A, uint64_t Mask) {
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  if(BcdFold) A ^= A >> 17;
+#endif
+  return A & Mask;
+}
 struct LookupCacheBaseLockToken {
 protected:
   // Protected constructor - only derived classes can construct
@@ -183,6 +193,105 @@ struct GuestToHostMap {
   void ClearCache(const LookupCacheWriteLockToken&);
 };
 
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+extern bool BcdSecond;
+extern unsigned BcdGrowth;
+extern uint32_t BcdEntries;
+extern uint32_t BcdIndexWidth;
+// An early change from N to 2*N rows costs N additional slots. Charge
+// each early promotion only once. Never credit a shrink or a destroyed thread.
+// Exhaustion leaves every normal time-based promotion and shrink unchanged.
+// The budget is per loaded module, not a cap on total memory or table size.
+inline std::atomic<uint32_t> BcdRemainingRows {1U << 20};
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+static inline bool BcdCanGrow(uint64_t rows) {
+  if (rows < 8192 || rows > 65536 || (rows & (rows-1))) return false;
+  uint32_t left = BcdRemainingRows.load(std::memory_order_relaxed);
+  while (rows <= left) {
+    if (BcdRemainingRows.compare_exchange_strong(left, left - static_cast<uint32_t>(rows), std::memory_order_relaxed)) {
+      return true;
+    }
+  }
+  return false;
+}
+static inline bool BcdBurst(unsigned policy, uint64_t count, uint64_t entries, int64_t period,
+                            uint64_t inc, uint64_t dec) {
+  if (!policy || policy>7 || inc!=250 || dec!=50 || count<inc ||
+      period<0 || period>=1000000000 || entries<8192 || entries>=131072 ||
+      (entries&(entries-1))) return false;
+  if (policy==6 && entries>=32768) return false;
+  if (policy==7 && entries>=65536) return false;
+  const uint64_t goal = policy==5 ? entries/4 : policy==4 ? entries/16 :
+                        policy==3 ? 8192u : policy==2 ? 2048u : 512u;
+  return count>=goal;
+}
+extern unsigned BcdReadMode;
+uintptr_t BcdSharedData();
+// A small, independently indexed backup to the direct-mapped dispatch cache.
+// It is never persisted. Per owner thread, same lifetime, lock and invalidation
+// as the L1. The guest tag is compared in full in the dispatcher on every hit.
+struct alignas(64) BcdSecondary {
+  static constexpr size_t Order = 13;
+  struct Slot { uintptr_t Guest, Host; };
+  static_assert(sizeof(Slot)==16 && offsetof(Slot,Guest)==0 && offsetof(Slot,Host)==8);
+  static constexpr size_t Mask = (1U << Order) - 1;
+  Slot Table[Mask+1] {};
+  static constexpr size_t Index(uintptr_t A) { return (A ^ (A >> Order)) & Mask; }
+  void Publish(uintptr_t Guest, uintptr_t Host) {
+    if (!Guest || !Host) return;
+    auto &v=Table[Index(Guest)];
+    __atomic_store_n(&v.Guest, uintptr_t{0}, __ATOMIC_RELEASE);
+    __atomic_store_n(&v.Host, Host, __ATOMIC_RELEASE);
+    __atomic_store_n(&v.Guest, Guest, __ATOMIC_RELEASE);
+  }
+  void Forget(uintptr_t Guest) {
+    auto &v=Table[Index(Guest)];
+    if (__atomic_load_n(&v.Guest, __ATOMIC_RELAXED) == Guest)
+      __atomic_store_n(&v.Guest, uintptr_t{0}, __ATOMIC_RELEASE);
+  }
+  void Reset() {
+    for (auto &v : Table) __atomic_store_n(&v.Guest, uintptr_t{0}, __ATOMIC_RELEASE);
+  }
+};
+static_assert(offsetof(BcdSecondary, Table)==0);
+
+#endif
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+// SPDX-License-Identifier: GPL-3.0-only
+// A hint for the *membership* (page,address), not a translation or a pointer.
+// The full page number follows from Address for the common same-page case.
+// If a block touches multiple pages all other page associations are inserted
+// into the authoritative tree normally. Existing LookupCache lock discipline.
+struct alignas(64) BcdMembership {
+  static constexpr unsigned Order = 13;
+  struct alignas(16) Row { uint64_t First, Second; };
+  Row Table[1u << Order] {};
+  static constexpr unsigned Index(uint64_t A) {
+    return static_cast<unsigned>((A * 0x9e3779b97f4a7c15ULL) >> (64 - Order));
+  }
+  void Forget(uint64_t A, uint64_t Page) {
+    if ((A >> 12) != Page) return;
+    Row& R = Table[Index(A)];
+    if (R.First == A) R.First = 0;
+    if (R.Second == A) R.Second = 0;
+  }
+  void Reset() { for (Row& R : Table) R = {}; }
+  template<class ReverseMap>
+  bool Register(ReverseMap& Reverse, uint64_t A, uint64_t Page) {
+    if (!A || (A >> 12) != Page) {
+      Reverse[Page].insert(A);
+      return true;
+    }
+    Row& R = Table[Index(A)];
+    if (R.First == A || R.Second == A) return false;
+    Reverse[Page].insert(A);
+    if (R.First) R.Second = R.First;
+    R.First = A;
+    return true;
+  }
+};
+static_assert(sizeof(BcdMembership) == 128 * 1024);
+#endif
 class LookupCache {
 public:
   struct LookupCacheEntry {
@@ -192,6 +301,9 @@ public:
 
   LookupCache(FEXCore::Context::ContextImpl* CTX);
   ~LookupCache();
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  uintptr_t GetBcdSecondary() const { return reinterpret_cast<uintptr_t>(BcdAlt); }
+#endif
 
   // Swaps out the underlying GuestToHostMap and clears all associated caches.
   // This interface requires the previous CodeBuffer to be provided despite not using it. This ensures the shared write lock is still valid.
@@ -202,7 +314,7 @@ public:
 
   uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
     // Try L1, no lock needed
-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
+    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[BcdLookupIndex(Address, L1PointerMask)];
     if (L1Entry.GuestCode == Address) {
       return L1Entry.HostCode;
     }
@@ -246,7 +358,11 @@ public:
       }
     }
 
-    if (HostPtr && DynamicL1Cache()) {
+    if (HostPtr && DynamicL1Cache()
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+        && !BcdEntries
+#endif
+       ) {
       UpdateDynamicL1Stats(Thread, Address, HostPtr);
     }
 
@@ -285,12 +401,22 @@ public:
 #endif
     const auto CurrentTime = std::chrono::system_clock::now();
     const auto Period = CurrentTime - LastPeriod;
-    if (Period >= SamplePeriod) {
+    bool BcdQuick=false;
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+    if (BcdGrowth && BcdSecond && BcdFold && BcdAlt && DisableL2Cache() && Period<SamplePeriod && CurrentTime>=LastPeriod) {
+      static_assert(sizeof(LookupCacheEntry) == 16);
+      BcdQuick=BcdBurst(BcdGrowth,L2L3CacheHits,CurrentL1Entries,
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(Period).count(),
+                        DynamicL1CacheIncreaseCountHeuristic(),DynamicL1CacheDecreaseCountHeuristic()) &&
+               BcdCanGrow(CurrentL1Entries);
+    }
+#endif
+    if (Period >= SamplePeriod || BcdQuick) {
       // If larger than the sample period then check if we need to increase L1 cache size.
       const double AveragePerSecond = static_cast<double>(L2L3CacheHits) /
-                                      static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count()) * 1000.0;
+                                      (BcdQuick ? 1000.0 : static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(Period).count())) * 1000.0;
 
-      if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
+      if (BcdQuick || AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
         if (CurrentL1Entries < MAX_L1_ENTRIES) {
           // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
           FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
@@ -303,7 +429,7 @@ public:
           Thread->CurrentFrame->State.L1Mask = GetScaledL1PointerMask();
 
           // If L1 was just shrunk, then we just removed our cached entry. Add it back.
-          AddL1Entry(GuestAddress, HostCode);
+          if (!BcdQuick) AddL1Entry(GuestAddress, HostCode);
         }
       } else if (AveragePerSecond < DynamicL1CacheDecreaseCountHeuristic()) {
         if (CurrentL1Entries > MIN_L1_ENTRIES) {
@@ -356,6 +482,9 @@ public:
 
   // Invalidates L1/L2 for a given guest block
   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+    if (BcdAlt) BcdAlt->Forget(Address);
+#endif
     // Do L1
 #if defined(_WIN32)
     // A dynamic L1 changes size, and an entry stays at the index the size of its time gave it: check
@@ -364,10 +493,10 @@ public:
     // code it runs, failed one launch in three). Entries past the current size were decommitted when
     // the cache shrank.
     for (size_t Entries = DynamicL1Cache() ? MIN_L1_ENTRIES : L1PointerMask + 1; Entries <= L1PointerMask + 1; Entries <<= 1) {
-      auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & (Entries - 1)];
+      auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[BcdLookupIndex(Address, Entries - 1)];
 #else
     {
-      auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
+      auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[BcdLookupIndex(Address, L1PointerMask)];
 #endif
       if (L1Entry.GuestCode == Address) {
         L1Entry.GuestCode = 0;
@@ -406,6 +535,9 @@ public:
 
     for (auto it = lower; it != upper; it++) {
       for (const auto& Entry : it->second) {
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+        if (BcdRecent) BcdRecent->Forget(Entry, it->first);
+#endif
         InvalidateCache(Entry, lk);
       }
     }
@@ -452,14 +584,26 @@ public:
   }
 
 private:
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  BcdSecondary *BcdAlt {};
+#endif
   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
+    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[BcdLookupIndex(GuestAddress, L1PointerMask)];
     L1Entry.GuestCode = GuestAddress;
     L1Entry.HostCode = HostCode;
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+    if (BcdAlt) BcdAlt->Publish(GuestAddress, HostCode);
+#endif
   }
 
   void CacheBlockMapping(uint64_t Address, const GuestToHostMap::BlockEntry& Entry, bool L1Only, const LookupCacheBaseLockToken& lk) {
     for (const auto& CodePage : Entry.CodePages) {
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+      if (BcdRecent) {
+        BcdRecent->Register(CachedCodePages, Address, CodePage >> 12);
+        continue;
+      }
+#endif
       CachedCodePages[CodePage >> 12].insert(Address);
     }
 
@@ -515,6 +659,9 @@ private:
 
   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
   fextl::map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  BcdMembership *BcdRecent {};
+#endif
 
   uintptr_t PagePointer;
   uintptr_t PageMemory;

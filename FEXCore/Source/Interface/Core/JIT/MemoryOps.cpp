@@ -15,6 +15,11 @@ $end_info$
 #include <FEXCore/Utils/CompilerDefs.h>
 #include <FEXCore/Utils/MathUtils.h>
 
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+namespace FEXCore { extern unsigned BcdReadMode; extern uint64_t BcdReadRegs; }
+namespace FEXCore { extern bool BcdTypedReads; extern uint32_t BcdLoadShape[31]; }
+namespace FEXCore { extern bool BcdOutline; }
+#endif
 namespace FEXCore::CPU {
 
 DEF_OP(LoadContext) {
@@ -933,6 +938,66 @@ DEF_OP(LoadMemTSO) {
       bool IsInline = IsInlineConstant(Guest.Offset, &Offset);
       LOGMAN_THROW_A_FMT(IsInline, "expected immediate");
     }
+
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec) && !defined(FEX_GUEST_WINDOW)
+    // The low Windows fixed page lives in Wine's shared, read-only mapping. This
+    // test concerns *data* reads only. No guest-code edits, pointer rewriting,
+    // stores, atomics, flags changes, new memory order or persistent host VA.
+    // Zero-displacement GPR loads observed on the exception path. In the common
+    // miss case, the two scratch values are dead and the original LOAD/NOP
+    // remains in place. The register mask is a code-size policy, never proof of a hit.
+    // Eligibility is a translation-time filter, never proof of a page hit.
+    // Only emit the extra guard for a measured acquire-load operand pattern.
+    const auto LocalReadCandidate = [&](unsigned Base, unsigned Out) {
+      if (Base>=31 || Out>=31 || !(FEXCore::BcdReadRegs & (1ULL << Base))) return false;
+      if (!FEXCore::BcdTypedReads) return true;
+      return OpSize==IR::OpSize::i64Bit && (FEXCore::BcdLoadShape[Base] & (1U << Out));
+    };
+    if (FEXCore::BcdReadMode && !Offset &&
+        (OpSize == IR::OpSize::i32Bit || OpSize == IR::OpSize::i64Bit) &&
+        LocalReadCandidate(MemReg.Idx(), Dst.Idx()) &&
+        MemReg.Idx() != TMP1.Idx() && MemReg.Idx() != TMP2.Idx() &&
+        Dst.Idx() != TMP1.Idx() && Dst.Idx() != TMP2.Idx()) {
+      if (FEXCore::BcdOutline && OpSize==IR::OpSize::i64Bit && FEXCore::BcdTypedReads) {
+        // Bit 0 is just a filter. Conditional transfers use the normal
+        // branch distance and code-space retry machinery.
+        BcdChecks.push_back({MemReg,{},{}});
+        auto& Check=BcdChecks.back();
+        mov(ARMEmitter::Size::i64Bit,TMP1,MemReg);
+        tbnz_OrRestart(MemReg,0,&Check.Test);
+        (void)Bind(&Check.Resume);
+        ldapur(Dst.X(),TMP1,0);
+        nop();
+        return;
+      }
+      ARMEmitter::ForwardLabel Original, Done;
+      // XOR with a logical immediate compares ALL high bits. Accept just the
+      // low 2048 bytes of a verified 4096-byte view, so a crossing access is
+      // impossible even for the last unaligned eight-byte operand.
+      eor(ARMEmitter::Size::i64Bit, TMP1, MemReg, uint64_t{0x7ffe0000});
+      lsr(ARMEmitter::Size::i64Bit, TMP2, TMP1, 11);
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &Original);
+      ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, BcdSharedPage));
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Original);
+      add(ARMEmitter::Size::i64Bit, TMP1, TMP2, TMP1);
+      if (OpSize == IR::OpSize::i32Bit) {
+        ldapur(Dst.W(), TMP1, 0);
+      } else {
+        ldapur(Dst.X(), TMP1, 0);
+      }
+      nop(); // Same FEX acquire-load and unaligned slow path as the fallback.
+      (void)b(&Done);
+      (void)Bind(&Original);
+      if (OpSize == IR::OpSize::i32Bit) {
+        ldapur(Dst.W(), MemReg, 0);
+      } else {
+        ldapur(Dst.X(), MemReg, 0);
+      }
+      nop();
+      (void)Bind(&Done);
+      return;
+    }
+#endif
 
     if (OpSize == IR::OpSize::i8Bit) {
       // 8bit load is always aligned to natural alignment

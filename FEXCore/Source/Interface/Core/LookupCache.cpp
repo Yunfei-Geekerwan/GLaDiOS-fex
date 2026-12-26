@@ -19,6 +19,14 @@ $end_info$
 #endif
 
 namespace FEXCore {
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+bool BcdMemoRequested = false;
+bool BcdFold = false;
+bool BcdSecond = false;
+uint32_t BcdEntries = 0;
+uint32_t BcdIndexWidth = 0;
+unsigned BcdGrowth=0;
+#endif
 GuestToHostMap::GuestToHostMap()
   : BlockLinks_mbr {"FEXMem_BlockLinks"} {
   BlockLinks_pma = fextl::make_unique<std::pmr::polymorphic_allocator<std::byte>>(&BlockLinks_mbr);
@@ -70,7 +78,9 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
 #else
     AllocationBase = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(AllocationSize, false, false));
 #endif
+#ifndef FEX_IOS_HOST
     LOGMAN_THROW_A_FMT(AllocationBase != -1ULL, "Failed to allocate L1-only LookupCache");
+#endif
 
     // No L2 regions exist. Leave these pointing at nothing usable so a stray
     // consumer faults immediately instead of scribbling on the L1 array.
@@ -90,9 +100,21 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
 #else
     AllocationBase = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, false));
 #endif
+#ifndef FEX_IOS_HOST
     LOGMAN_THROW_A_FMT(AllocationBase != -1ULL, "Failed to allocate PagePointer");
+#endif
     PagePointer = AllocationBase;
   }
+
+#ifdef FEX_IOS_HOST
+  // BCD lookup-cache allocation guard: VirtualAlloc can return NULL when the arena is full.
+  if (!AllocationBase || AllocationBase == static_cast<uintptr_t>(-1)) {
+    LogMan::Msg::EFmt("[TI-IC] lookup cache unavailable ({} bytes), refusing thread startup", AllocationSize);
+    AllocationBase = 0;
+    L1Pointer = 0;
+    return;
+  }
+#endif
 
   // Disable THP on whatever we actually mapped.
   FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(AllocationBase), AllocationSize,
@@ -116,6 +138,12 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
     L1Pointer = AllocationBase;
   }
   FEXCore::Allocator::VirtualName("FEXMem_Lookup_L1", reinterpret_cast<void*>(L1Pointer), MAX_L1_SIZE);
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  if (!L2Enabled && BcdSecond) {
+    void *storage = FEXCore::Allocator::aligned_alloc(alignof(BcdSecondary), sizeof(BcdSecondary));
+    if (storage) BcdAlt = ::new (storage) BcdSecondary();
+  }
+#endif
 
   {
     const uint64_t Live = LookupCacheLive.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -126,8 +154,22 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
                       L2Enabled ? "full-l2" : "l1-only", AllocationSize >> 20, Live, Cum, Bytes >> 20, TotalCacheSize >> 20);
   }
 
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  if (!L2Enabled && BcdMemoRequested) {
+    // Allocation failure keeps the original reverse map path.
+    void *storage = FEXCore::Allocator::aligned_alloc(alignof(BcdMembership), sizeof(BcdMembership));
+    if (storage) BcdRecent = ::new (storage) BcdMembership();
+  }
+#endif
   VirtualMemSize = ctx->Config.VirtualMemSize;
 
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  static_assert(MIN_L1_ENTRIES==8192 && MAX_L1_ENTRIES==131072);
+  if (BcdEntries) {
+    CurrentL1Entries=BcdEntries;
+    L1PointerMask=CurrentL1Entries-1;
+  } else
+#endif
   if (DynamicL1Cache()) {
     // Start at minimum size when dynamic.
     L1PointerMask = MIN_L1_ENTRIES - 1;
@@ -152,6 +194,23 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
 }
 
 LookupCache::~LookupCache() {
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  if (BcdRecent) {
+    BcdRecent->~BcdMembership();
+    FEXCore::Allocator::aligned_free(BcdRecent);
+  }
+#endif
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  if (BcdAlt) {
+    BcdAlt->~BcdSecondary();
+    FEXCore::Allocator::aligned_free(BcdAlt);
+  }
+#endif
+#ifdef FEX_IOS_HOST
+  if (!AllocationBase) {
+    return;
+  }
+#endif
   // ml606: free what was actually mapped. PagePointer/TotalCacheSize only
   // describe the full layout and are wrong (PagePointer is 0) in L1-only mode.
   FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(AllocationBase), AllocationSize);
@@ -181,12 +240,18 @@ void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
 }
 
 void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  if (BcdAlt) BcdAlt->Reset();
+#endif
   // TODO: Preserve code cache entries?
   // ml606: clear exactly what is mapped. In L1-only mode that is the L1 array
   // alone; using TotalCacheSize here would decommit 48MB we never allocated.
   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(AllocationBase), AllocationSize, false);
 
   // TODO: Rename this member to avoid confusion with code caching
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  if (BcdRecent) BcdRecent->Reset();
+#endif
   CachedCodePages.clear();
 }
 

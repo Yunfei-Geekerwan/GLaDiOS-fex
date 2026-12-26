@@ -365,11 +365,29 @@ DEF_OP(ExitFunction) {
 #endif // !FEX_CALLRET_STACK_UNUSED
 
     // L1 Cache
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+    if (FEXCore::BcdFold && FEXCore::BcdIndexWidth && RipReg.Idx()!=TMP1.Idx() && RipReg.Idx()!=TMP2.Idx()) {
+      // Use the same mask as the per-thread C++ lookup and the dispatcher.
+      // Compare the full guest tag and keep the same fallbacks.
+      static_assert(sizeof(LookupCache::LookupCacheEntry)==16);
+      ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+      eor(ARMEmitter::Size::i64Bit, TMP2, RipReg, RipReg, ARMEmitter::ShiftType::LSR, 17);
+      ubfiz(ARMEmitter::Size::i64Bit, TMP2, TMP2, 4, FEXCore::BcdIndexWidth);
+    } else
+    if (FEXCore::BcdFold) {
+      ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
+      eor(ARMEmitter::Size::i64Bit, TMP1, RipReg, RipReg, ARMEmitter::ShiftType::LSR, 17);
+      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+      ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+    } else
+#endif
+    {
     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
 
     // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
     // L1Mask is pre-shifted.
     and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+    }
     add(TMP1, TMP1, TMP2);
 
     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);

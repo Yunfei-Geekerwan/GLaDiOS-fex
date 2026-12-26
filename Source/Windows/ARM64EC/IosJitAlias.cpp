@@ -26,13 +26,43 @@
 
 #ifdef FEX_IOS_HOST
 
+// SPDX-License-Identifier: GPL-3.0-only
+// Marks only. A clear bit rules out *every* previously published PE range.
+// No pointer, destination or negative result is cached. Reuse, removal,
+// capacity refusal and collisions are allowed to cause extra full walks.
+extern "C" {
+alignas(64) uint64_t BcdSeen[4096] {};
+}
+static inline uint32_t BcdPageIndex(uint64_t Page) {
+  return (Page ^ (Page >> 18)) & ((1u << 18)-1);
+}
+static void BcdPublishPages(uint64_t PeBase, uint64_t Size) {
+  if (!Size) return;
+  const uint64_t First=PeBase>>16;
+  const uint64_t Last=(PeBase+(Size-1))>>16;
+  if ((Size-1)>~uint64_t{0}-PeBase || Last-First >= (1u<<18)) {
+    // Also bounds work on oversized and malformed inputs. Saturate.
+    for (auto& Word : BcdSeen) __atomic_store_n(&Word, ~uint64_t{0}, __ATOMIC_RELEASE);
+    return;
+  }
+  for (uint64_t P=First;P<=Last;++P) {
+    const uint32_t I=BcdPageIndex(P);
+    __atomic_fetch_or(&BcdSeen[I>>6], uint64_t{1}<<(I&63), __ATOMIC_RELEASE);
+  }
+}
+
 struct IosAliasEntry {
   uint64_t PeBase;
   uint64_t JitBase;
   uint64_t Size;
   uint64_t _Padding;  // Keeps the struct 32-byte to make array stride a power of 2.
 };
-constexpr int kMaxEntries = 256;
+/* madeira-bcd alias-capacity-v1 (round 624, Borderlands GOTY Enhanced V0FQAS): room for 1024 entries; the limit in force
+ * (g_AliasCap) stays 256 unless env.MADEIRA_FEX_ALIAS_MAX asks for more (ProcessInit, IosAliasSetCapacity). Module.S walks
+ * IosAliasCount entries, never the array's size. */
+constexpr int kMaxEntries = 1024;
+static int g_AliasCap = 256;
+static uint64_t g_AliasRefused = 0;
 
 // extern "C" storage (not anonymous-namespace) so Module.S's ExitFunctionEC
 // can reach the table via adrp/:lo12: — it translates the branch target
@@ -398,6 +428,9 @@ void BTCpu64IosAddAliasMapping(uint64_t PeBase, uint64_t JitBase, uint64_t Size)
     }
   }
 
+  // Positive summary must include early registrations, before ProcessInit.
+  BcdPublishPages(PeBase, Size);
+  __atomic_thread_fence(__ATOMIC_RELEASE);
   WidenJitBounds(JitBase, Size);
 
   // Retire every entry whose PE range overlaps the incoming image: a live
@@ -428,7 +461,7 @@ void BTCpu64IosAddAliasMapping(uint64_t PeBase, uint64_t JitBase, uint64_t Size)
     }
   }
 
-  if (count >= kMaxEntries) {
+  if (count >= g_AliasCap) {   /* madeira-bcd alias-capacity-v1 */
     /* ml1106: a silent refusal here means ExitFunctionEC never translates this
      * image, so EVERY x64->EC call into it pays a Mach exec-fault redirect
      * (ph-rdr59: 69k of every 100k redirects were one kernelbase export). */
@@ -437,8 +470,7 @@ void BTCpu64IosAddAliasMapping(uint64_t PeBase, uint64_t JitBase, uint64_t Size)
      * unix call that corrupted the running syscall's frame (gta-2237:
      * RockstarService died at pc == its syscall frame). Count only
      * (tools/patch-fex-ios-alias-full-quiet.py). */
-    static uint64_t refused = 0;
-    __atomic_fetch_add(&refused, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_AliasRefused, 1, __ATOMIC_RELAXED);   /* madeira-bcd alias-capacity-v1: read by IosAliasStats */
     return;
   }
   g_Entries[count].PeBase = PeBase;
@@ -446,6 +478,18 @@ void BTCpu64IosAddAliasMapping(uint64_t PeBase, uint64_t JitBase, uint64_t Size)
   g_Entries[count].Size = Size;
   __sync_synchronize();
   g_EntryCount = count + 1;
+}
+
+/* madeira-bcd alias-capacity-v1: the limit (256..1024; ProcessInit, env.MADEIRA_FEX_ALIAS_MAX) and the table's state for
+ * the miss line. Called from Module.cpp, which cannot reach this TU's globals itself. */
+void IosAliasSetCapacity(int Cap) {
+  g_AliasCap = Cap < 256 ? 256 : Cap > kMaxEntries ? kMaxEntries : Cap;
+}
+
+void IosAliasStats(int* Count, int* Cap, uint64_t* Refused) {
+  *Count = g_EntryCount;
+  *Cap = g_AliasCap;
+  *Refused = __atomic_load_n(&g_AliasRefused, __ATOMIC_RELAXED);
 }
 
 uint64_t IosJitTranslate(uint64_t Addr) {

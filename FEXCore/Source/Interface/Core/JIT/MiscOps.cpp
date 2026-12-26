@@ -21,6 +21,9 @@ $end_info$
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/Utils/EnumUtils.h>
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+namespace FEXCore { extern uint32_t BcdPauseTicks; }
+#endif
 
 namespace FEXCore::CPU {
 
@@ -231,8 +234,11 @@ DEF_OP(ProcessorID) {
   }
 #ifdef _WIN32
   else {
-    // If on Windows and TPIDRRO isn't supported (like in wine), then this is a programming error.
-    ERROR_AND_DIE_FMT("Unsupported");
+    // madeira-bcd: ProcessorID reports CPU 0 (tools/patch-fex-ios-processorid.py, round 630, Hearts of Iron IV's dowser.exe TM3HCY): iOS has no CPU
+    // number in TPIDRRO_EL0, and a Go runtime keeps an RDTSCP path that FEX translates without ever running it. RDTSCP's IA32_TSC_AUX
+    // and RDPID read 0 instead of the translation ending the process.
+    LoadConstant(ARMEmitter::Size::i32Bit, GetReg(Node), 0);
+    return;
   }
 #else
   // We always need to spill x8 since we can't know if it is live at this SSA location
@@ -341,6 +347,15 @@ DEF_OP(RDRAND) {
 }
 
 DEF_OP(Yield) {
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  if (FEXCore::BcdPauseTicks) {
+    // Code generation only. TMP1 is an emitter scratch, NZCV is untouched.
+    // Keep the normal YIELD. Do not wait for memory or skip an iteration.
+    mrs(TMP1, ARMEmitter::SystemRegister::CNTVCT_EL0);
+    add(ARMEmitter::Size::i64Bit, TMP1, TMP1, FEXCore::BcdPauseTicks);
+    wfet(TMP1);
+  }
+#endif
   yield();
 }
 

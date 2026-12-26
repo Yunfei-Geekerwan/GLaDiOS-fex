@@ -549,6 +549,10 @@ struct CpuStateFrame {
   uint64_t IosCpuArea {};
   uint64_t IosXpCallCount {};
   uint64_t IosAliasHint {};
+  // madeira-bcd ec-exit-pool-v1: the entry whose pool copy held this thread's last target that was already a pool
+  // address (ExitFunctionECJitPool in ARM64EC/Module.S, at the offset ARM64EC/Module.cpp checks). It takes the 8 bytes
+  // of padding before x87_exact_int: no other field moves.
+  uint64_t IosAliasPoolHint {};
 #endif
   // madeira-bcd x87-exact: added {
 
@@ -563,6 +567,12 @@ struct CpuStateFrame {
    * Kept separate from ARM64EC's mm state. */
   alignas(16) uint64_t x87_exact_int[8][2] {};
   uint32_t x87_exact_valid {};
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  // Addresses of permanent table slots. No translated addresses are cached.
+  uint64_t IosEcMap[128] {};
+  uintptr_t BcdSecondaryPtr {};
+  uintptr_t BcdSharedPage {};
+#endif
   // madeira-bcd x87-exact: added }
 };
 // madeira-bcd x87-exact: added {

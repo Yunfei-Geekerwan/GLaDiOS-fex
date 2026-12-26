@@ -210,9 +210,18 @@ void Dispatcher::EmitDispatcher() {
     // ARM64EC target (never in L1) take the loop top as before.
     ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
     (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTop);
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+    if (FEXCore::BcdFold) {
+      ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+      eor(ARMEmitter::Size::i64Bit, TMP4, EC_CALL_CHECKER_PC_REG, EC_CALL_CHECKER_PC_REG, ARMEmitter::ShiftType::LSR, 17);
+      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+    } else
+#endif
+    {
     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
     and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, EC_CALL_CHECKER_PC_REG, ARMEmitter::ShiftType::LSL,
          FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+    }
     add(TMP1, TMP1, TMP2);
     ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, 0);
     sub(TMP2, TMP2, EC_CALL_CHECKER_PC_REG);
@@ -309,9 +318,18 @@ void Dispatcher::EmitDispatcher() {
    * preserved); no flag-setting instructions (NZCV must survive here). */
   {
     ARMEmitter::ForwardLabel L1Miss;
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+    if (FEXCore::BcdFold) {
+      ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+      eor(ARMEmitter::Size::i64Bit, TMP4, RipReg, RipReg, ARMEmitter::ShiftType::LSR, 17);
+      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+    } else
+#endif
+    {
     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
     // Entry address = L1Pointer + ((RIP << ilog2(entry size)) & pre-scaled mask)
     and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+    }
     add(TMP1, TMP1, TMP2);
     ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, 0);
     sub(TMP2, TMP2, RipReg);
@@ -322,6 +340,25 @@ void Dispatcher::EmitDispatcher() {
   }
 
   if (DisableL2Cache()) {
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+    if (FEXCore::BcdSecond) {
+      // Existing L1 miss. TMP1/2/4 are the scratch registers of the same path.
+      // A miss keeps RIP and NZCV intact. No stack or translated code changes.
+      using S = FEXCore::BcdSecondary;
+      ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, BcdSecondaryPtr));
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &NoBlock);
+      (void)cbz(ARMEmitter::Size::i64Bit, RipReg, &NoBlock);
+      eor(ARMEmitter::Size::i64Bit, TMP2, RipReg, RipReg, ARMEmitter::ShiftType::LSR, S::Order);
+      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, S::Mask);
+      add(TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, 4);
+      ldar(TMP2, TMP1);
+      sub(TMP2, TMP2, RipReg);
+      (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &NoBlock);
+      ldr(TMP4, TMP1, 8);
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &NoBlock);
+      br(TMP4);
+    }
+#endif
     (void)b(&NoBlock);
   } else {
     // This is the block cache lookup routine
@@ -368,11 +405,21 @@ void Dispatcher::EmitDispatcher() {
       // If we've made it here then we have a real compiled block
       {
         // update L1 cache
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+        if (FEXCore::BcdFold) {
+          ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
+          eor(ARMEmitter::Size::i64Bit, TMP1, RipReg.R(), RipReg.R(), ARMEmitter::ShiftType::LSR, 17);
+          and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+          ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+        } else
+#endif
+        {
         ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
 
         // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
         // L1Mask is pre-shifted.
         and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg.R(), ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+        }
         add(TMP1, TMP1, TMP2);
 
         stp<ARMEmitter::IndexType::OFFSET>(TMP4, RipReg, TMP1);
@@ -753,15 +800,25 @@ void Dispatcher::EmitDispatcher() {
     ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
     (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTop);
 
-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
-
     if (rip_offset) {
       add(ARMEmitter::Size::i64Bit, TMP3, TMP3, rip_offset);
     }
 
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+    if (FEXCore::BcdFold) {
+      ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Mask));
+      eor(ARMEmitter::Size::i64Bit, TMP1, TMP3, TMP3, ARMEmitter::ShiftType::LSR, 17);
+      and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+      ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+    } else
+#endif
+    {
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+
     // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
     // L1Mask is pre-shifted.
     and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+    }
     add(TMP1, TMP1, TMP2);
 
     ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);

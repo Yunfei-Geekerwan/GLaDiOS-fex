@@ -79,6 +79,8 @@ extern "C" int ios_va_log_len;
  * PE images are copied into the JIT pool. */
 extern "C" uint64_t IosJitTranslate(uint64_t Addr);
 extern "C" uint64_t IosJitReverseTranslate(uint64_t Addr);
+extern "C" void IosAliasSetCapacity(int Cap);                      // madeira-bcd alias-capacity-v1
+extern "C" void IosAliasStats(int* Count, int* Cap, uint64_t* Refused);   // madeira-bcd alias-capacity-v1
 extern "C" uint64_t IosSubfloorToReal(uint64_t Addr);   // ml951
 extern "C" uint64_t IosSubfloorToLow(uint64_t Addr);    // ml951
 extern "C" uint64_t IosSubfloorClipSize(uint64_t LowAddr, uint64_t Size);  // ml951
@@ -135,6 +137,9 @@ extern IMAGE_DOS_HEADER __ImageBase; // Provided by the linker
 extern void* ExitFunctionEC;
 #ifdef FEX_IOS_HOST
 extern void* ExitFunctionECJit;
+extern void* ExitFunctionECJitPool;
+extern void* ExitFunctionECJitWays;
+extern void* ExitFunctionECJitSeen;
 #endif
 extern void* CheckCall;
 extern void* ExitFunctionSuspendPoint;
@@ -285,6 +290,25 @@ ThreadCPUArea GetCPUArea() {
 #else
   return ThreadCPUArea(NtCurrentTeb());
 #endif
+}
+
+// ec-no-cpu-area-v1 madeira-bcd (round 2026-11-11, R1-S3 / X1 S1c): a native ARM64 thread of an ARM64EC session (services.exe, cmd.exe, conhost.exe)
+// has TEB->ChpeV2CpuAreaInfo == NULL (build/ntdll-unix/thread_ios.c, "NOT setting cpu_area") although the ARM64EC ntdll still calls
+// these hooks for it. Such a thread is not emulated: there is no thread state to ask for. A TEB that cannot be read keeps the old path.
+inline bool HasCPUArea() {
+#ifdef FEX_IOS_HOST
+  const _TEB* Teb = IOSLoadTEB();
+#else
+  const _TEB* Teb = NtCurrentTeb();
+#endif
+  if (!Teb) {
+    return true;
+  }
+  return *reinterpret_cast<void* const*>(reinterpret_cast<uintptr_t>(Teb) + ThreadCPUArea::TEBCPUAreaOffset) != nullptr;
+}
+
+inline bool HasEmulatorThreadState() {
+  return HasCPUArea() && GetCPUArea().ThreadState();
 }
 
 #ifdef FEX_IOS_HOST
@@ -997,8 +1021,12 @@ public:
       static uint32_t QueryFailCount = 0;
       if (QueryFailCount < 12) {
         QueryFailCount++;
-        LogMan::Msg::EFmt("[iOS-xquery] MISS tracker={} addr={:#x} rev={:#x}",
-                          static_cast<void*>(&*InvalidationTracker), Address, IosJitReverseTranslate(Address));
+        int AliasCount = 0, AliasCap = 0;   /* madeira-bcd alias-capacity-v1: how full the table is */
+        uint64_t AliasRefused = 0;
+        IosAliasStats(&AliasCount, &AliasCap, &AliasRefused);
+        LogMan::Msg::EFmt("[iOS-xquery] MISS tracker={} addr={:#x} rev={:#x} alias-table={}/{} refused={}",
+                          static_cast<void*>(&*InvalidationTracker), Address, IosJitReverseTranslate(Address), AliasCount, AliasCap,
+                          AliasRefused);
       }
     }
 #endif
@@ -1098,6 +1126,36 @@ static bool IosSmcStoreFastPath(FEXCore::Core::InternalThreadState* Thread, ARM6
 /* madeira-bcd: guest branch history v1. DATA, never a native-callable thunk. */
 /* Keep a word-sized global, matching the module's iOS relocation guards. */
 namespace FEXCore::Core { uint32_t IosGuestBranchTraceEnabled = 0; }
+namespace FEXCore { extern bool BcdMemoRequested; extern bool BcdFold; }
+namespace FEXCore { extern unsigned BcdGrowth; }
+namespace FEXCore { extern uint32_t BcdEntries, BcdIndexWidth; }
+namespace FEXCore { uint32_t BcdPauseTicks=0; }
+namespace FEXCore { extern bool BcdSecond;
+unsigned BcdReadMode = 0;
+uint64_t BcdReadRegs = (1ULL << 25);
+bool BcdTypedReads=false;
+uint32_t BcdLoadShape[31] {};
+bool BcdOutline=false;
+extern "C" int IosSubfloorEnum(int Index, uint64_t* Low, uint64_t* Real, uint64_t* Size);
+// This is the process-wide, lifetime-stable shared allocation Wine registers
+// with no per-process owner. Never substitute a pointer for a missing mapping.
+uintptr_t BcdSharedData() {
+  constexpr uint64_t Base = 0x7ffe0000ull;
+  uint64_t Low, Real, Size;
+  uintptr_t Found = 0;
+  for (int i=0; IosSubfloorEnum(i, &Low, &Real, &Size); ++i) {
+    if (!Size || Low > Base + 4095 || (Low < Base && Size <= Base - Low)) continue;
+    if (Found || Low != Base || Size < 4096 || Size > 65536 ||
+        (Real & 4095) || Real < (1ull<<32) || Real >= (1ull<<48)) return 0;
+    Found=Real;
+  }
+  if (!Found || IosSubfloorToReal(Base) != Found || IosSubfloorToReal(Base+4095) != Found+4095) return 0;
+  static std::atomic_flag Said {};
+  if (!Said.test_and_set(std::memory_order_relaxed))
+    LogMan::Msg::EFmt("[code-buffer] shared_page_ready=1");
+  return Found;
+}
+}
 extern "C" const uint64_t IosGuestBranchTraceLayout[3] = {
   0x314744454742444dULL,
   offsetof(FEXCore::Core::CpuStateFrame, IosGuestBranchHistory) |
@@ -1163,11 +1221,84 @@ NTSTATUS ProcessInit() {
   /* Recorder emitted only for this executable, before CTX/JIT creation. */
   const auto& ExecutableName = AppConfigName;
   const auto& HistoryName = ExecutableName;
+  // Common per-thread lookup caches. Preserve opt-outs and persistent cache layouts.
+  FEX_CONFIG_OPT(BcdDiskCache, DISKCACHE);
+  FEX_CONFIG_OPT(BcdCodeCache, ENABLECODECACHINGWIP);
+  const char* LocalOff=getenv("MADEIRA_FEX_LOCAL_OFF");
+  const bool BcdCommon=!BcdDiskCache() && !BcdCodeCache() && !(LocalOff && LocalOff[0]=='1');
+  const bool BcdTitle=BcdCommon && !_stricmp(HistoryName.c_str(), "b1-Win64-Shipping.exe");
+  FEXCore::BcdMemoRequested=BcdCommon;
+  FEXCore::BcdFold=BcdCommon;
+  // The immutable choice and mask must be set before creating the first
+  // thread or emitting the dispatcher. Preserve explicit cache settings.
+  if (const auto* Off=getenv("BCD_DISABLE_TITLE_TABLE"); BcdTitle &&
+      !(Off && Off[0]=='1') && !getenv("FEX_DYNAMICL1CACHE") &&
+      !getenv("FEX_DYNAMICL1CACHEINCREASECOUNTHEURISTIC") &&
+      !getenv("FEX_DYNAMICL1CACHEDECREASECOUNTHEURISTIC")) {
+    FEXCore::BcdIndexWidth=17;
+    FEXCore::BcdEntries=1u<<FEXCore::BcdIndexWidth;
+    LogMan::Msg::EFmt("[code-buffer] bcd_l1_fixed_bits={}", FEXCore::BcdIndexWidth);
+    LogMan::Msg::EFmt("[code-buffer] bcd_l1_rows={}", FEXCore::BcdEntries);
+  }
+  if (BcdCommon) LogMan::Msg::EFmt("[code-buffer] fold_index=17");
+  FEXCore::BcdReadMode=0;
+  FEXCore::BcdReadRegs=72384706U;
+  FEXCore::BcdTypedReads=BcdTitle;
+  if (const auto* Off=getenv("BCD_DISABLE_OUTLINE"); BcdTitle && !(Off && *Off=='1')) {
+    FEXCore::BcdOutline=true;
+    FEXCore::BcdReadMode=2;
+    LogMan::Msg::EFmt("[code-buffer] bcd_load_pairs=7");
+    LogMan::Msg::EFmt("[code-buffer] bcd_outline=1");
+  }
+  FEXCore::BcdLoadShape[1]=0x00000040U;
+  FEXCore::BcdLoadShape[6]=0x00000040U;
+  FEXCore::BcdLoadShape[7]=0x00000080U;
+  FEXCore::BcdLoadShape[15]=0x00008000U;
+  FEXCore::BcdLoadShape[20]=0x00000040U;
+  FEXCore::BcdLoadShape[22]=0x00008000U;
+  FEXCore::BcdLoadShape[26]=0x00000040U;
+  FEXCore::BcdSecond=BcdCommon;
+    // A short observation may request an earlier promotion only after
+    // enough slow lookups to promote over an entire ordinary period.
+    // Never publish pointers here. Respect both the common and specific opt-outs.
+    if (const char *Off=getenv("BCD_DISABLE_EARLY_GROWTH");
+        FEXCore::BcdFold && FEXCore::BcdSecond && !(Off && Off[0]=='1')) {
+      FEXCore::BcdGrowth=4;
+      LogMan::Msg::EFmt("[code-buffer] early_growth=4");
+    }
+  // No persistent host code reuse across feature/setting changes.
+  if (BcdCommon) {
+    const auto *Permit=getenv("BCD_LOCAL_TIMED_HINT_AVAILABLE");
+    const auto *Off=getenv("BCD_DISABLE_TIMED_PAUSE");
+    uint64_t Hz=0;
+    __asm volatile("mrs %0, CNTFRQ_EL0" : "=r"(Hz));
+    if (Permit && !strcmp(Permit,"1") && !(Off && Off[0]=='1') && Hz==1000000000ULL) {
+      FEXCore::BcdPauseTicks=BcdTitle ? 192u : 32u;
+      LogMan::Msg::EFmt("[code-buffer] pause_ticks={}", FEXCore::BcdPauseTicks);
+    }
+  }
+  if(BcdCommon) LogMan::Msg::EFmt("[code-buffer] secondary_index=8192");
   const char* HistoryOpt = getenv("MADEIRA_FEX_BRANCH_HISTORY");
   FEXCore::Core::IosGuestBranchTraceEnabled =
     _stricmp(HistoryName.c_str(), "Launcher.exe") == 0 && !(HistoryOpt && HistoryOpt[0] == '0');
   LogMan::Msg::IFmt("FEX: branch-history-v1 madeira-bcd enabled={} exe={}",
                    FEXCore::Core::IosGuestBranchTraceEnabled != 0, ExecutableName);
+  {
+    /* madeira-bcd alias-capacity-v1 (round 624): env.MADEIRA_FEX_ALIAS_MAX = 1024 lets this process's alias table hold more than
+     * 256 image copies (Borderlands GOTY Enhanced: 304). Unset or not a number: 256, as before. */
+    const char* CapOpt = getenv("MADEIRA_FEX_ALIAS_MAX");
+    int Cap = 0;
+    for (const char* p = CapOpt; p && *p >= '0' && *p <= '9' && Cap < 100000; p++) {
+      Cap = Cap * 10 + (*p - '0');
+    }
+    if (Cap > 0) {
+      int Count = 0, InForce = 0;
+      uint64_t Refused = 0;
+      IosAliasSetCapacity(Cap);
+      IosAliasStats(&Count, &InForce, &Refused);
+      LogMan::Msg::IFmt("[iOS-alias] madeira-bcd alias table limit {} (MADEIRA_FEX_ALIAS_MAX={}) exe={}", InForce, CapOpt, ExecutableName);
+    }
+  }
 #endif
 
 
@@ -1254,7 +1385,35 @@ NTSTATUS ProcessInit() {
 #endif
 #endif
 
+#ifdef FEX_IOS_HOST
+  /* madeira-bcd: Launcher full SMC v1. Keep the configured SMC policy by
+   * default: the full-validator trial did not fix the HLT and produces
+   * larger JIT blocks. Explicit opt-in still checks original bytes before
+   * each guest instruction and recompiles changed blocks with FEX's
+   * existing validator. This is not a trap bypass or a single step. */
+  {
+    const auto SmcName = fextl::string {ExecutableName};
+    const char* SmcOpt = getenv("MADEIRA_LAUNCHER_FULL_SMC");
+    const char* SmcExplicit = getenv("FEX_SMCCHECKS");
+    const bool SmcEnable = _stricmp(SmcName.c_str(), "Launcher.exe") == 0 &&
+                          SmcOpt && strcmp(SmcOpt, "1") == 0 && !(SmcExplicit && SmcExplicit[0]);
+    if (SmcEnable) {
+      FEXCore::Config::Set(FEXCore::Config::CONFIG_SMCCHECKS,
+                          fextl::fmt::format("{}", static_cast<unsigned>(FEXCore::Config::CONFIG_SMC_FULL)));
+    }
+    FEX_CONFIG_OPT(SmcEffective, SMCCHECKS);
+    LogMan::Msg::IFmt("FEX: launcher-smc-v1 madeira-bcd enabled={} mode={} exe={}",
+                     SmcEnable, static_cast<unsigned>(SmcEffective()), ExecutableName);
+  }
+#endif
   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
+#ifdef FEX_IOS_HOST
+  if (BcdTitle && !getenv("FEX_MAXINST")) {
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_MAXINST, "1024");
+    FEX_CONFIG_OPT(BcdEffective, MAXINST);
+    LogMan::Msg::EFmt("[code-buffer] shape_limit={}", static_cast<unsigned>(BcdEffective()));
+  }
+#endif
 
   FEXCore::Profiler::Init("", "");
 
@@ -1283,6 +1442,23 @@ NTSTATUS ProcessInit() {
     const char* LeanOpt = getenv("MADEIRA_FEX_EC_EXIT_LEAN");
     IosEcExitLean = !HostFeatures.SupportsAFP && !(LeanOpt && strcmp(LeanOpt, "0") == 0);
     LogMan::Msg::IFmt("FEX: ec-exit-lean-v1 madeira-bcd enabled={} afp={}", IosEcExitLean != 0, HostFeatures.SupportsAFP);
+    /* madeira-bcd ec-exit-pool-v1 (round 670, engine review I10): MADEIRA_FEX_EC_EXIT_POOL=1 installs ExitFunctionECJitPool, the
+     * lean exit with a per-thread hint for targets already inside a pool copy; only on top of the lean exit. IosEcExitLean = 2
+     * says so (no new data word in this file). Default off. */
+    const char* PoolOpt = getenv("MADEIRA_FEX_EC_EXIT_POOL");
+    if (IosEcExitLean && PoolOpt && strcmp(PoolOpt, "1") == 0) {
+      IosEcExitLean = 2;
+    }
+    LogMan::Msg::IFmt("FEX: ec-exit-pool-v1 madeira-bcd enabled={}", IosEcExitLean == 2);
+    // Only on the already-eligible, non-AFP path. Never change a selected pool path.
+    if (const char *off = getenv("BCD_DISABLE_EC_MAP"); BcdCommon && !(off && off[0]=='1') && IosEcExitLean==1) {
+      IosEcExitLean = 3;
+      LogMan::Msg::EFmt("[code-buffer] ec_alias_cache=128");
+      if (auto *Disable=getenv("BCD_DISABLE_EC_SEEN"); !(Disable && *Disable=='1')) {
+        IosEcExitLean=6;
+        LogMan::Msg::EFmt("[code-buffer] bcd_pe_seen=1");
+      }
+    }
 #endif
 #ifndef FEX_IOS_HOST
     CTX->SetCPUIDHostFeatures(FEX::Windows::FetchCPUFeatures().GetCPUIDFeatureRegisters());
@@ -1377,6 +1553,32 @@ NTSTATUS ProcessInit() {
     LogMan::Msg::IFmt("FEX: callret-elide-v1 madeira-bcd enabled={}", IosCallRetStackElided != 0);
   }
 #endif
+#ifdef FEX_IOS_HOST
+  {
+    /* callret-lean-v1 madeira-bcd (tools/patch-fex-ios-callret-lean.py): the JIT reads the same variable itself, the same way
+     * (CallRetLeanEnabled in JIT.cpp); here it is only said in the log, and only when it is on. */
+    const char* LeanOpt = getenv("MADEIRA_FEX_CALLRET_LEAN");
+    if (LeanOpt && LeanOpt[0] == '1' && !LeanOpt[1]) {
+      LogMan::Msg::IFmt("FEX: callret-lean-v1 madeira-bcd enabled=1 (no suspend check at the point a guest CALL returns to)");
+    }
+  }
+#endif
+#ifdef FEX_IOS_HOST
+  {
+    /* callret-small-v1 madeira-bcd: with the stack elided nothing touches a thread's call-ret region, so
+     * MADEIRA_FEX_CALLRET_RESERVE_KB (64 to 8191 KiB, rounded up to 64 KiB, guard pages included) sets how
+     * much of the FEX arena each thread's region takes instead of 8 MiB + 8 KiB. Unset, 0, out of range or
+     * with the stack kept: today's size. Set before InitCore and the first thread; never changed after. */
+    const char* ReserveOpt = getenv("MADEIRA_FEX_CALLRET_RESERVE_KB");
+    const long ReserveKB = ReserveOpt ? atol(ReserveOpt) : 0;
+    IosCallRetReserveBytes = 0;
+    if (IosCallRetStackElided && ReserveKB >= 64 && ReserveKB < 8192) {
+      const uint64_t Total = ((uint64_t)ReserveKB * 1024 + 0xFFFF) & ~uint64_t {0xFFFF};
+      IosCallRetReserveBytes = (uint32_t)(Total - 2 * FEXCore::Utils::FEX_PAGE_SIZE);
+    }
+    LogMan::Msg::IFmt("FEX: callret-small-v1 madeira-bcd reserve={:#x}", IosCallRetReserveBytes);
+  }
+#endif
   CTX->InitCore();
   Exception::HandlerConfig.emplace(*CTX);
 #ifdef FEX_IOS_HOST
@@ -1397,6 +1599,7 @@ NTSTATUS ProcessInit() {
   }
 #endif
   InvalidationTracker.emplace(*CTX, Threads);
+  LogMan::Msg::IFmt("[readfile-rwx] ARM64EC range history v2");
   {
     // MADEIRA: hot SMC pages (InvalidationTracker::EnableHotSMCPages). madeira-bcd (round 632): OFF unless
     // env.MADEIRA_SMC_HOT_PAGE names a threshold N (N write faults within a second make a page hot; unset, empty,
@@ -1468,7 +1671,43 @@ NTSTATUS ProcessInit() {
 #ifdef FEX_IOS_HOST
 // BCD, 2026-12-17. Our iOS hosts use the process-term notification gate.
 // They cannot guarantee the cooperative suspend acknowledgement used below.
-void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {}
+// process-term-v1 madeira-bcd (night round 2026-11-11, X1 S3): set by ProcessTerm(handle, FALSE) when NtTerminateProcess(0) starts the process's end
+// (RtlExitUserProcess); the memory hooks below return at once while it is set (the emulator's context may already be torn down:
+// InvalidateAlignedInterval faulted at 0xf0 in 3 % of the exits of build 634). Trivially constructed: it is read after the module's own detach.
+std::atomic<bool> FexProcessTerminating {false};
+
+#if defined(ARCHITECTURE_arm64ec) && defined(__clang__)
+// memmove-exit-thunk-v1 madeira-bcd (thebcd69/bcd-games#112): Clang lowers C++ memmove calls via
+// @llvm.memmove without emitting #memmove$exit_thunk, causing lld-link to patch
+// x10 = ImageBase+0 ("MZ") in #memmove's ARM64EC import stub. Explicit
+// no_builtin calls force Clang to emit the standard $iexit_thunk$cdecl$i8$i8i8i8
+// aliases for memmove, memcpy, and memset with zero runtime overhead.
+__attribute__((used, noinline, no_builtin("memmove", "memcpy", "memset")))
+static void IosAnchorBuiltinExitThunks(void* Dst, const void* Src, int Val, size_t Count) {
+  (void)memmove(Dst, Src, Count);
+  (void)memcpy(Dst, Src, Count);
+  (void)memset(Dst, Val, Count);
+}
+#endif
+
+void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
+  if (!After) {
+    FexProcessTerminating.store(true, std::memory_order_relaxed);
+    static std::atomic<uint32_t> Reported {0};
+    if (Reported.fetch_add(1, std::memory_order_relaxed) == 0) {
+      // The context's first word (its vtable pointer) is what the faulting exit thread read as 0: record it while the process is whole.
+      const uint64_t Ctx = reinterpret_cast<uint64_t>(CTX.get());
+      uint64_t First = ~0ULL;
+      if (Ctx && ios_fex_band_base && Ctx >= ios_fex_band_base && Ctx + 8 <= ios_fex_band_end && !(Ctx & 7)) {
+        First = *reinterpret_cast<const volatile uint64_t*>(Ctx);
+      }
+      LogMan::Msg::EFmt("[fex-term] rev=r652 ProcessTerm handle={} ctx={:#x} ctx[0]={:#x} tracker={}: the memory hooks stop using the emulator's tracker",
+                        Handle, Ctx, First, InvalidationTracker.has_value());
+    }
+  } else if (Status) {
+    FexProcessTerminating.store(false, std::memory_order_relaxed);   // the process is not ending after all
+  }
+}
 #else
 static void SuspendAllThreads() {
   // Pulse suspending with lock to ensure threads exit.
@@ -1742,6 +1981,9 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
     if (IosDeferAvLog) IosLogAv();   /* ml1055: NOT self-modifying code -- a real fault, always logged */
   }
 
+  if (!CTX) {   // ec-teardown-ctx-v1 madeira-bcd (round 626): the emulator was torn down while the process ends; nothing here can
+    return false;   // handle this exception, so it goes on to Wine (as for any pc outside the JIT) instead of faulting here
+  }
   bool IsJIT = CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc);
   if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Exception::HandleUnalignedAccess(CPUArea, *NativeContext, IsJIT)) {
     LogMan::Msg::DFmt("Handled unaligned atomic: new pc: {:X}", NativeContext->Pc);
@@ -1797,6 +2039,9 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
 }
 
 NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
+  if (!HasCPUArea()) {   // ec-no-cpu-area-v1 madeira-bcd: a native ARM64 thread of an ARM64EC session is not emulated; Wine goes on with the exception
+    return STATUS_SUCCESS;
+  }
   bool Cont {};
   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
@@ -1917,7 +2162,10 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
  * required for its correctness. Drop the BEFORE/AFTER mutex entirely
  * and just call into the tracker directly on AFTER. */
 void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL After, NTSTATUS Status) {
-  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+  if (FexProcessTerminating.load(std::memory_order_relaxed)) {   // process-term-v1 madeira-bcd
+    return;
+  }
+  if (!InvalidationTracker || !HasEmulatorThreadState()) {   // ec-no-cpu-area-v1 madeira-bcd
     return;
   }
 
@@ -1937,7 +2185,10 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL 
 }
 
 void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NTSTATUS Status) {
-  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+  if (FexProcessTerminating.load(std::memory_order_relaxed)) {   // process-term-v1 madeira-bcd
+    return;
+  }
+  if (!InvalidationTracker || !HasEmulatorThreadState()) {   // ec-no-cpu-area-v1 madeira-bcd
     return;
   }
 
@@ -1949,7 +2200,10 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
 }
 
 void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, NTSTATUS Status) {
-  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+  if (FexProcessTerminating.load(std::memory_order_relaxed)) {   // process-term-v1 madeira-bcd
+    return;
+  }
+  if (!InvalidationTracker || !HasEmulatorThreadState()) {   // ec-no-cpu-area-v1 madeira-bcd
     return;
   }
 
@@ -2075,7 +2329,7 @@ NTSTATUS NotifyMapViewOfSection(void* Unk1, void* Address, void* Unk2, SIZE_T Si
 }
 
 void NotifyUnmapViewOfSection(void* Address, BOOL After, NTSTATUS Status) {
-  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+  if (!InvalidationTracker || !HasEmulatorThreadState()) {   // ec-no-cpu-area-v1 madeira-bcd
     return;
   }
 
@@ -2090,8 +2344,52 @@ void NotifyUnmapViewOfSection(void* Address, BOOL After, NTSTATUS Status) {
   }
 }
 
+// flush-selfshared-v1 madeira-bcd (thebcd69/bcd-games#112, Football Manager 27):
+// CompileCode / IOSFlushOneInstr call NtFlushInstructionCache on FEX's own JIT
+// pool while CompileBlock holds CodeInvalidationMutex SHARED. If a nested guest
+// fault/SEH cleared CPUArea->InSyscallCallback, Wine's NtFlushInstructionCache
+// re-enters BTCpu64FlushInstructionCache and takes CodeInvalidationMutex
+// EXCLUSIVELY on the same thread (guaranteed self-deadlock, w=00010001). Every
+// normal guest flush runs with TEB+0x16f0 == 0 and TEB+0x16d0 == 0.
+static bool IosFlushSelfHoldsCodeLock() {
+  if (!CTX) {
+    return false;
+  }
+  uint64_t Teb = 0;
+  __asm__ volatile("mov %0, x18" : "=r"(Teb));
+  const uint64_t Stamp = CTX->GetCodeInvalidationMutex().IosStampAddress();
+  auto SelfHeld = [Stamp](uint64_t T) {
+    if (!T) {
+      return false;
+    }
+    const bool SharedSelf = *reinterpret_cast<const uint32_t*>(T + 0x16f0) != 0 &&
+                            *reinterpret_cast<const uint64_t*>(T + 0x16f8) == Stamp;
+    const bool UnpubSelf = *reinterpret_cast<const uint64_t*>(T + 0x16d0) != 0;
+    return SharedSelf || UnpubSelf;
+  };
+#ifdef FEX_IOS_HOST
+  const uint64_t TebTsd = reinterpret_cast<uint64_t>(IOSLoadTEB());
+#else
+  const uint64_t TebTsd = 0;
+#endif
+  return SelfHeld(Teb) || (TebTsd != Teb && SelfHeld(TebTsd));
+}
+
 void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
-  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+  if (FexProcessTerminating.load(std::memory_order_relaxed)) {   // process-term-v1 madeira-bcd
+    return;
+  }
+  if (!InvalidationTracker || !HasEmulatorThreadState()) {   // ec-no-cpu-area-v1 madeira-bcd
+    return;
+  }
+
+  if (IosFlushSelfHoldsCodeLock()) {   // flush-selfshared-v1 madeira-bcd
+    static std::atomic<uint32_t> Skips {0};
+    const auto N = ++Skips;
+    if (N <= 16) {
+      LogMan::Msg::EFmt("[flush-selfshared] madeira-bcd #{} addr={} size={:#x}: thread already holds CodeInvalidationMutex shared -- skipping self-deadlocking re-entry",
+                        N, Address, static_cast<uint64_t>(Size));
+    }
     return;
   }
 
@@ -2100,7 +2398,20 @@ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
 }
 
 void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
-  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+  if (FexProcessTerminating.load(std::memory_order_relaxed)) {   // process-term-v1 madeira-bcd
+    return;
+  }
+  if (!InvalidationTracker || !HasEmulatorThreadState()) {   // ec-no-cpu-area-v1 madeira-bcd
+    return;
+  }
+
+  if (IosFlushSelfHoldsCodeLock()) {   // flush-selfshared-v1 madeira-bcd
+    static std::atomic<uint32_t> Skips {0};
+    const auto N = ++Skips;
+    if (N <= 16) {
+      LogMan::Msg::EFmt("[flush-selfshared] madeira-bcd #{} addr={} size={:#x}: thread already holds CodeInvalidationMutex shared -- skipping self-deadlocking re-entry",
+                        N, Address, static_cast<uint64_t>(Size));
+    }
     return;
   }
 
@@ -2109,7 +2420,20 @@ void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
 }
 
 void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
-  if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+  if (FexProcessTerminating.load(std::memory_order_relaxed)) {   // process-term-v1 madeira-bcd
+    return;
+  }
+  if (!InvalidationTracker || !HasEmulatorThreadState()) {   // ec-no-cpu-area-v1 madeira-bcd
+    return;
+  }
+
+  if (IosFlushSelfHoldsCodeLock()) {   // flush-selfshared-v1 madeira-bcd
+    static std::atomic<uint32_t> Skips {0};
+    const auto N = ++Skips;
+    if (N <= 16) {
+      LogMan::Msg::EFmt("[flush-selfshared] madeira-bcd #{} addr={} size={:#x}: thread already holds CodeInvalidationMutex shared -- skipping self-deadlocking re-entry",
+                        N, Address, static_cast<uint64_t>(Size));
+    }
     return;
   }
 
@@ -2140,19 +2464,30 @@ void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
  * Instrumentation[9] is dead space we own for the whole thread lifetime and
  * is zero-initialized with the TEB. (Slot 10 is the wine chrome-ipc PUMP
  * beacon; keep clear of it.) */
-static bool* IosInLockedRWXReadSlot() {
+static bool* IosInLockedRWXReadSlot(void* Teb = IOSLoadTEB()) {
   /* TEB->Instrumentation[9] = 0x16b8 + 9*8. mingw's _TEB doesn't expose the
    * field, so address it by offset; wine's EC ntdll stamps Instrumentation[10]
    * (0x1708) as the PUMP beacon, pinning this layout on device. */
-  return reinterpret_cast<bool*>(reinterpret_cast<uintptr_t>(NtCurrentTeb()) + 0x1700);
+  // BCD ReadFile 2026-12-16. Use the same TSD-backed TEB as GetCPUArea.
+  return Teb ? reinterpret_cast<bool*>(reinterpret_cast<uintptr_t>(Teb) + 0x1700) : nullptr;
+}
+
+static uint32_t& IosNestedRWXReads(bool* Slot) {
+  // Upper word of our existing Instrumentation[9]. Slot 10 starts at 0x1708.
+  return *reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(Slot) + 4);
 }
 
 void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After, NTSTATUS Status) {
-  auto* ThreadState = GetCPUArea().ThreadState();
   bool* InLockedRead = IosInLockedRWXReadSlot();
+  if (!InLockedRead) return;
+  auto* ThreadState = HasCPUArea() ? GetCPUArea().ThreadState() : nullptr;   // ec-no-cpu-area-v1 madeira-bcd
 
   if (After) {
     if (*InLockedRead) {
+      if (IosNestedRWXReads(InLockedRead)) {
+        --IosNestedRWXReads(InLockedRead);
+        return;
+      }
       *InLockedRead = false;
       if (ThreadState) {
         GetFrontendThreadData(ThreadState)->InLockedRWXRead = false;
@@ -2163,14 +2498,32 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
     return;
   }
 
+  if (*InLockedRead) {
+    // The outer syscall already owns both locks. Its lifetime must cover
+    // every nested AFTER, even if the CPU area disappears in the meantime.
+    ++IosNestedRWXReads(InLockedRead);
+    if (InvalidationTracker && ThreadState) {
+      InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size));
+    }
+    return;
+  }
+
   if (!InvalidationTracker || !ThreadState) {
     return;
   }
 
+  if (!InvalidationTracker->MayContainCode(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {
+    return;
+  }
   ThreadCreationMutex.lock();
+  if (!InvalidationTracker->HasRWXOverlap(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {
+    ThreadCreationMutex.unlock();
+    return;
+  }
   CTX->GetCodeInvalidationMutex().lock();
   if (InvalidationTracker->BeginUntrackedWriteLocked(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size))) {
     GetFrontendThreadData(ThreadState)->InLockedRWXRead = true;
+    IosNestedRWXReads(InLockedRead) = 0;
     *InLockedRead = true;
   } else {
     CTX->GetCodeInvalidationMutex().unlock();
@@ -2233,7 +2586,7 @@ extern "C" uint32_t BTCpu64IosReleaseThreadHolds(void* TebPtr, uint64_t* OutStam
 
   auto* Depth = reinterpret_cast<volatile uint32_t*>(reinterpret_cast<uintptr_t>(Teb) + 0x16f0);
   auto* Stamp = reinterpret_cast<volatile uint64_t*>(reinterpret_cast<uintptr_t>(Teb) + 0x16f8);
-  auto* InLockedRead = IosInLockedRWXReadSlot();
+  auto* InLockedRead = IosInLockedRWXReadSlot(TebPtr);
 
   const uint64_t StampVal = *Stamp;
   const uint32_t DepthVal = *Depth;
@@ -2261,8 +2614,9 @@ extern "C" uint32_t BTCpu64IosReleaseThreadHolds(void* TebPtr, uint64_t* OutStam
 
   // Rule 3 first: the exclusive pair, in NotifyReadFile's own release order.
   if (RWXRead) {
+    IosNestedRWXReads(InLockedRead) = 0;
     *InLockedRead = false;
-    auto* ThreadState = GetCPUArea().ThreadState();
+    auto* ThreadState = TebPtr == IOSLoadTEB() && HasCPUArea() ? GetCPUArea().ThreadState() : nullptr;
     if (ThreadState) {
       GetFrontendThreadData(ThreadState)->InLockedRWXRead = false;
     }
@@ -2307,6 +2661,9 @@ static void IosTiLog(const char* msg) {
 #endif
 
 NTSTATUS ThreadInit() {
+  if (!HasCPUArea()) {   // ec-no-cpu-area-v1 madeira-bcd: a native ARM64 thread of an ARM64EC session has no emulator state to build
+    return STATUS_SUCCESS;
+  }
 #ifdef FEX_IOS_HOST
   /* iOS-Madeira diagnostic: log entry to thread-init so we can confirm Wine
    * is calling BTCpu64ThreadInit for the main x86_64 thread before the
@@ -2458,10 +2815,16 @@ NTSTATUS ThreadInit() {
   static_assert(offsetof(FEXCore::Core::CpuStateFrame, IosCpuArea) == 3920, "IOS_FRAME_CPU_AREA in Module.S");
   static_assert(offsetof(FEXCore::Core::CpuStateFrame, IosXpCallCount) == 3928, "IOS_FRAME_XP_COUNT in Module.S");
   static_assert(offsetof(FEXCore::Core::CpuStateFrame, IosAliasHint) == 3936, "IOS_FRAME_ALIAS_HINT in Module.S");
+  static_assert(offsetof(FEXCore::Core::CpuStateFrame, IosAliasPoolHint) == 3944, "IOS_FRAME_ALIAS_POOL_HINT in Module.S");
   // ExitFunctionECJit reads the CPU area from the frame; the doorbell it reads is the frame's own
   // SuspendDoorbell, which CPUArea.Area->SuspendDoorbell points at (set below).
   Thread->CurrentFrame->IosCpuArea = reinterpret_cast<uint64_t>(CPUArea.Area);
-  Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(IosEcExitLean ? &ExitFunctionECJit : &ExitFunctionEC);
+  static_assert(offsetof(FEXCore::Core::CpuStateFrame, IosEcMap) == 4088);
+  if (IosEcExitLean == 3)
+    memset(Thread->CurrentFrame->IosEcMap, 0, sizeof(Thread->CurrentFrame->IosEcMap));
+  Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(IosEcExitLean == 6 ? &ExitFunctionECJitSeen : IosEcExitLean == 3 ? &ExitFunctionECJitWays
+                                                                               : IosEcExitLean == 2 ? &ExitFunctionECJitPool
+                                                                               : IosEcExitLean ? &ExitFunctionECJit : &ExitFunctionEC);
 #else
   Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
 #endif
@@ -2811,6 +3174,10 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
 
   FEX::Windows::CallRetStack::DestroyThread(ThreadState);
   CTX->DestroyThread(ThreadState);
+  // threadterm-clear-area-v1 madeira-bcd: the state is gone; the CPU area must not name it (an exception on this thread reaches ResetToConsistentState,
+  // whose `!CPUArea.ThreadState()` guard is for exactly this: Splinter Cell Conviction 2QWXFW read the freed state through the stale slot)
+  CPUArea.ThreadState() = nullptr;
+  CPUArea.StateFrame() = nullptr;
   ::VirtualFree(reinterpret_cast<void*>(CPUArea.EmulatorStackLimit()), 0, MEM_RELEASE);
   if (ThreadTID == GetCurrentThreadId()) {
     static std::atomic<uint32_t> DeinitCount;
