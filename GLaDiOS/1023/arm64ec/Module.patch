@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/Source/Windows/ARM64EC/Module.cpp
++++ b/FEX/Source/Windows/ARM64EC/Module.cpp
+@@ -1435,6 +1435,21 @@
+   {
+     auto HostFeatures =
+       FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Arm64ec, FEX::Windows::UnixLib::GetPID());
++#ifdef FEX_IOS_HOST
++    // Limit these folds to the tested NEON, in-memory ARM64EC path.
++    const bool Folds = BcdCommon && !FEXCore::Config::Get_ENABLECODECACHEVALIDATION() &&
++                       !HostFeatures.ProcessFeatures.SupportsSVE128 && !HostFeatures.ProcessFeatures.SupportsSVE256;
++    const auto Enabled = [Folds](const char* Key) {
++      const char* Value = getenv(Key);
++      return Folds && (!Value || !strcmp(Value, "1"));
++    };
++    HostFeatures.FoldScalarInserts = !HostFeatures.SupportsAFP && Enabled("GLADIOS_FEX_SCALAR");
++    HostFeatures.FoldBitfields = Enabled("GLADIOS_FEX_BITFIELDS");
++    HostFeatures.FoldSIMD = Enabled("GLADIOS_FEX_SIMD");
++    HostFeatures.FoldLEA = Enabled("GLADIOS_FEX_LEA");
++    LogMan::Msg::IFmt("GLaDiOS: scalar fold={} bitfields={} simd={} lea={}", HostFeatures.FoldScalarInserts != 0,
++                      HostFeatures.FoldBitfields != 0, HostFeatures.FoldSIMD != 0, HostFeatures.FoldLEA != 0);
++#endif
+     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+ #ifdef FEX_IOS_HOST
+     /* ExitFunctionECJit (Module.S) leaves out ExitFunctionEC's FPCR test, so it is used only without AFP,

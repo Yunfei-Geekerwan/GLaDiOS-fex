@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/Core.cpp
+@@ -2369,7 +2369,10 @@
+ #else
+   constexpr bool MayUseDiskCache = true;
+ #endif
+-  auto Region = MayUseDiskCache ? SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP) : std::nullopt;
++  // The normal in-memory JIT has no consumer for an executable section here.
++  // A code map can still be recorded independently of the disk cache.
++  const bool NeedsSection = MayUseDiskCache && (DiskCache.IsReadingDiskCache() || (!CodeCache.IsGeneratingCache && CodeMapWriter));
++  auto Region = NeedsSection ? SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP) : std::nullopt;
+   std::optional<DiskCache::CodeHitData> Hit;
+   std::optional<uint64_t> DiskCacheGuestCodeKey;
+   if (MayUseDiskCache) {

@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEX/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -151,5 +151,6 @@
+     // Sever any links to this block
+-    auto lower = BlockLinks->lower_bound({Address, nullptr});
+-    auto upper = BlockLinks->upper_bound({Address, reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(UINTPTR_MAX)});
+-    for (auto it = lower; it != upper; it = BlockLinks->erase(it)) {
++    // BlockLinkTag orders identical destinations contiguously. The iterator
++    // returned by erase already identifies the next link to check.
++    for (auto it = BlockLinks->lower_bound({Address, nullptr}); it != BlockLinks->end() && it->first.GuestDestination == Address;
++         it = BlockLinks->erase(it)) {
+       it->second(it->first.HostLink);
+@@ -164,6 +165,6 @@
+
++    const uint64_t LastPage = (Start + Length - 1) >> 12;
+     auto lower = CodePages.lower_bound(Start >> 12);
+-    auto upper = CodePages.upper_bound((Start + Length - 1) >> 12);
+-
+-    for (auto it = lower; it != upper; it++) {
++    auto it = lower;
++    for (; it != CodePages.end() && it->first <= LastPage; ++it) {
+       for (const auto& Entry : it->second) {
+@@ -172,3 +173,3 @@
+     }
+-    CodePages.erase(lower, upper);
++    CodePages.erase(lower, it);
+   }
+@@ -532,6 +533,6 @@
+
++    const uint64_t LastPage = (Start + Length - 1) >> 12;
+     auto lower = CachedCodePages.lower_bound(Start >> 12);
+-    auto upper = CachedCodePages.upper_bound((Start + Length - 1) >> 12);
+-
+-    for (auto it = lower; it != upper; it++) {
++    auto it = lower;
++    for (; it != CachedCodePages.end() && it->first <= LastPage; ++it) {
+       for (const auto& Entry : it->second) {
+@@ -543,4 +544,4 @@
+     }
+-    bool ret = upper != lower;
+-    CachedCodePages.erase(lower, upper);
++    bool ret = it != lower;
++    CachedCodePages.erase(lower, it);
+     return ret;

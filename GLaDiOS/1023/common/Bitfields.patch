@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -64,4 +64,5 @@
+ #include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+
++#include <bit>
+ #include <cstdio>
+@@ -1135,6 +1136,56 @@
+   PendingTargetLabel = nullptr;
+   PendingCallReturnTargetLabel = nullptr;
+
++  // GLaDiOS: after RA, a shift and mask can share one bitfield instruction
++  // when AND overwrites the shift destination. Neither operation writes flags.
++  const auto TryBitfield = [this](IR::NodeIterator& It, const IR::NodeIterator End) {
++    const auto [Node, Shift] = *It;
++    uint64_t Amount;
++    const auto Bits = IR::OpSizeAsBits(Shift->Size);
++    if ((Bits != 32 && Bits != 64) || !IsInlineConstant(Shift->Args[1], &Amount) || !Amount || Amount >= Bits) {
++      return false;
++    }
++
++    // Skip only literal metadata. Stop at guest PC markers, block boundaries,
++    // relocations and every other operation, including any flag consumer.
++    auto Next = It;
++    for (unsigned Step = 0; Step < 6 && ++Next != End; ++Step) {
++      const auto [Dest, Op] = *Next;
++      if (Op->Op == IR::OP_INLINECONSTANT) {
++        continue;
++      }
++
++      uint64_t Mask;
++      if (Op->Op != IR::OP_AND || Op->Size != Shift->Size || Dest->Reg != Node->Reg || !Op->Args[0].IsImmediate() ||
++          IR::PhysicalRegister(Op->Args[0]).Raw != Node->Reg || !IsInlineConstant(Op->Args[1], &Mask)) {
++        return false;
++      }
++      if (Bits == 32) {
++        Mask &= 0xFFFFFFFFu;
++      }
++      const bool Left = Shift->Op == IR::OP_LSHL;
++      if (Left) {
++        Mask >>= Amount;
++      }
++
++      // The useful bits must be consecutive, starting at zero. Exclude any
++      // sign-extension bits introduced by an arithmetic right shift.
++      const auto Width = std::countr_one(Mask);
++      if (!Width || (Mask & (Mask + 1)) || Amount + Width > Bits) {
++        return false;
++      }
++
++      if (Left) {
++        ubfiz(ConvertSize48(Shift), GetReg(Node), GetReg(Shift->Args[0]), Amount, Width);
++      } else {
++        ubfx(ConvertSize48(Shift), GetReg(Node), GetReg(Shift->Args[0]), Amount, Width);
++      }
++      It = Next;
++      return true;
++    }
++    return false;
++  };
++
+   // [iOS-Madeira] verbose IR block loop entry log suppressed
+   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+     auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
+@@ -1194,7 +1245,13 @@
+     // [iOS-Madeira] verbose block-header-done log suppressed
+     {
+       int OpIdx = 0;
+-      for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
++      const auto Code = IR->GetCode(BlockNode);
++      for (auto It = Code.begin(), End = Code.end(); It != End; ++It) {
++        auto [CodeNode, IROp] = *It;
++        if ((IROp->Op == IR::OP_LSHL || IROp->Op == IR::OP_LSHR || IROp->Op == IR::OP_ASHR) &&
++            CTX->HostFeatures.FoldBitfields && TryBitfield(It, End)) {
++          continue;
++        }
+         // [iOS-Madeira] verbose per-op dispatch log suppressed
+         switch (IROp->Op) {
+ #define REGISTER_OP(op, x) \

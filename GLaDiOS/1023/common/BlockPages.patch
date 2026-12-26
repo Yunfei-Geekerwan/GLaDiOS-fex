@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEX/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -15,4 +15,7 @@
+ #include <FEXCore/fextl/memory_resource.h>
+
++#include <algorithm>
++#include <memory>
++#include <ranges>
+ #include <cstdint>
+ #include <span>
+@@ -117,7 +120,59 @@
+   BlockLinksMapType* BlockLinks;
+
++  // Own the page list for each mapping. A pair covers small blocks in
++  // place, without expanding the old vector field or borrowing memory
++  // from a decoder, another block or a disk mapping.
++  class BlockPages {
++    static constexpr size_t InlineCount = 2;
++    union Storage {
++      uint64_t Inline[InlineCount] {};
++      uint64_t* Heap;
++    } Data {};
++    size_t Count {};
++
++    void Release() noexcept {
++      if (Count > InlineCount) fextl::FEXAlloc<uint64_t> {}.deallocate(Data.Heap, Count);
++    }
++
++  public:
++    BlockPages() = default;
++    explicit BlockPages(const std::ranges::sized_range auto& Pages)
++      : Count {Pages.size()} {
++      if (Count > InlineCount) {
++        if (Count > SIZE_MAX / sizeof(uint64_t)) [[unlikely]] {
++          fextl::ReportAllocationFailure(alignof(uint64_t), SIZE_MAX);
++        }
++        Data.Heap = fextl::FEXAlloc<uint64_t> {}.allocate(Count);
++        std::uninitialized_copy(Pages.begin(), Pages.end(), Data.Heap);
++      } else {
++        std::copy(Pages.begin(), Pages.end(), Data.Inline);
++      }
++    }
++    ~BlockPages() {
++      Release();
++    }
++
++    BlockPages(BlockPages&& Other) noexcept
++      : Data {std::exchange(Other.Data, Storage {})}
++      , Count {std::exchange(Other.Count, 0)} {}
++    BlockPages& operator=(BlockPages&& Other) noexcept {
++      if (this != &Other) {
++        Release();
++        Data = std::exchange(Other.Data, Storage {});
++        Count = std::exchange(Other.Count, 0);
++      }
++      return *this;
++    }
++
++    const uint64_t* begin() const { return Count > InlineCount ? Data.Heap : Data.Inline; }
++    const uint64_t* end() const { return begin() + Count; }
++    size_t size() const { return Count; }
++    uint64_t operator[](size_t Index) const { return begin()[Index]; }
++  };
++  static_assert(sizeof(BlockPages) <= sizeof(fextl::vector<uint64_t>));
++
+   struct BlockEntry {
+     uint64_t HostCode;
+-    fextl::vector<uint64_t> CodePages;
++    BlockPages CodePages;
+   };
+
+@@ -135,7 +190,5 @@
+     //       may already contain the block address. Since is comparatively rare, we'll just leak
+     //       one of the two blocks in this case.
+-    return BlockList
+-      .insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, fextl::vector<uint64_t>(CodePages.begin(), CodePages.end())})
+-      .first->second;
++    return BlockList.insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, BlockPages {CodePages}}).first->second;
+   }
+
+--- a/FEX/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/Core.cpp
+@@ -2511,5 +2511,5 @@
+ #endif
+
+-  fextl::vector<uint64_t> CodePages;
++  GuestToHostMap::BlockPages CodePages;
+
+   if (NeedsAddGuestCodeRanges) {
+@@ -2517,6 +2517,5 @@
+     // contain code, inform the frontend so it can setup SMC detection.
+     auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+-    CodePages.reserve(BlockInfo->CodePages.size());
+-    CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
++    CodePages = GuestToHostMap::BlockPages {BlockInfo->CodePages};
+     for (auto CodePage : BlockInfo->CodePages) {
+       if (Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+--- a/FEX/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -767,5 +767,10 @@
+   // Read block list from cache file
+   // TODO: Store section-ized BlockLists in cache file
+-  using BlockListEntry = decltype(GuestToHostMap::BlockList)::value_type;
++  // Disk records are mutable until rebasing is complete.
++  struct LoadedBlock {
++    uint64_t HostCode;
++    fextl::vector<uint64_t> CodePages;
++  };
++  using BlockListEntry = std::pair<uint64_t, LoadedBlock>;
+   fextl::vector<BlockListEntry> BlockList(Code.NumBlocks);
+   {

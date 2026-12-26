@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1326,7 +1326,8 @@
+ }
+
+ void Decoder::AddBranchTarget(uint64_t Target) {
+-  if (VisitedBlocks.contains(Target)) {
++  // The entry starts directly and never needs a work-list node.
++  if (Target == EntryPoint || VisitedBlocks.contains(Target)) {
+     return;
+   }
+
+@@ -1645,14 +1646,18 @@
+   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
+   bool WantsDataMasks = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache();
+
+-  while (!FinalInstruction && (Paused || !BlocksToDecode.empty())) {
++  while (!FinalInstruction && (EntryBlock || Paused || !BlocksToDecode.empty())) {
+     bool Pausing = false;
+     fextl::vector<DecodedBlocks>::iterator BlockIt;
+     if (!Paused || BlockResume == -1) {
+-      auto BlockDecodeIt = BlocksToDecode.begin();
+-      uint64_t RIPToDecode = *BlockDecodeIt;
+-      BlocksToDecode.erase(BlockDecodeIt);
+-      VisitedBlocks.emplace(RIPToDecode);
++      uint64_t RIPToDecode = EntryPoint;
++      if (!EntryBlock) {
++        // Both sets use the same allocator. Transfer the work item without
++        // allocating a second copy of its address.
++        auto Pending = BlocksToDecode.extract(BlocksToDecode.begin());
++        RIPToDecode = Pending.value();
++        VisitedBlocks.insert(std::move(Pending));
++      }
+
+       auto BlockSuccIt = std::lower_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), RIPToDecode,
+                                           [](const auto& a, uint64_t Address) { return a.Entry < Address; });
+@@ -1722,6 +1727,8 @@
+       LastFieldReadSize = 0;
+       BlockIt->BlockStatus = DecodeInstruction(OpAddress);
+       if (HitBadRelocation) {
++        // A failed entry was consumed, even when a paused lookup tries again.
++        EntryBlock = false;
+         BlockInfo.TotalInstructionCount = 0;
+         BlockInfo.Blocks = {*BlockIt};
+         BlockInfo.EntryPoints.clear();
+@@ -1884,7 +1891,22 @@
+   LOGMAN_THROW_A_FMT(BlockInfo.Is64BitMode == CTX->Config.Is64BitMode, "Expected operating mode to not change at runtime!");
+
+   EntryPoint = PC;
+-  BlockInfo.EntryPoints = {PC};
++  // Reuse one tree node across decodes. Still reset the whole set when
++  // the previous block had multiple page references or entry points.
++  const auto ResetTo = [](fextl::set<uint64_t>& Keys, uint64_t Value) {
++    if (Keys.empty()) {
++      Keys.insert(Value);
++      return;
++    }
++    if (Keys.size() == 1 && *Keys.begin() == Value) {
++      return;
++    }
++    auto First = Keys.extract(Keys.begin());
++    Keys.clear();
++    First.value() = Value;
++    Keys.insert(std::move(First));
++  };
++  ResetTo(BlockInfo.EntryPoints, PC);
+
+   TotalInstructions = 0;
+
+@@ -1904,12 +1926,12 @@
+   DecodedMinAddress = EntryPoint;
+   DecodedMaxAddress = EntryPoint;
+
+-  // Entry is a jump target
+-  BlocksToDecode = {PC};
++  // The first block is implicit. Queue only the discovered successors.
++  BlocksToDecode.clear();
+
+   CurrentCodePage = PC & FEXCore::Utils::FEX_PAGE_MASK;
+
+-  BlockInfo.CodePages = {CurrentCodePage};
++  ResetTo(BlockInfo.CodePages, CurrentCodePage);
+
+   EntryBlock = true;
+   FinalInstruction = false;

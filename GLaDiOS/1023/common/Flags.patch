@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEX/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -20,6 +20,7 @@
+ #include <FEXCore/fextl/deque.h>
+ #include <FEXCore/fextl/vector.h>
+
++#include <span>
+ #include <cstdlib> // madeira-bcd: getenv for MADEIRA_FEX_KEEP_DEAD_LOADS
+
+ // Flag bit flags
+@@ -101,27 +102,107 @@
+ };
+
+ struct BlockInfo {
+-  fextl::vector<uint32_t> Predecessors;
+-  Ref Node;
++  // Most blocks have at most two predecessors. Preserve edge order and
++  // use the FEX allocator for larger joins. No storage crosses passes.
++  struct Edges {
++    uint32_t Local[2] {};
++    size_t Count {};
++    fextl::vector<uint32_t> Extra;
++    size_t size() const { return Count; }
++    bool empty() const { return !Count; }
++    size_t capacity() const { return Count <= 2 ? 2 : Extra.capacity(); }
++    const uint32_t* data() const { return Count <= 2 ? Local : Extra.data(); }
++    const uint32_t* begin() const { return data(); }
++    const uint32_t* end() const { return data() + Count; }
++    uint32_t operator[](size_t i) const { return data()[i]; }
++    void push_back(uint32_t ID) {
++      if (Count < 2) {
++        Local[Count] = ID;
++      } else {
++        if (Count == 2) {
++          Extra.reserve(4);
++          Extra.assign(Local, Local + 2);
++        }
++        Extra.push_back(ID);
++      }
++      ++Count;
++    }
++  } Predecessors;
++  Ref Node {};
+   uint8_t Flags;
+   bool InWorklist;
+ };
+
++// A small compile-local FIFO saves a full deque page for short graphs.
++// A node can be queued again before its old entry has been popped.
++// Fall back to the original deque also on unexpected growth.
++class BlockWorklist {
++  static constexpr size_t Capacity = 16;
++  uint32_t Items[Capacity];
++  size_t Head {};
++  size_t Count {};
++  fextl::deque<uint32_t> Overflow;
++
++  bool Grow() {
++    if (Count == Capacity) [[unlikely]] {
++      for (size_t i = 0; i < Count; ++i) {
++        Overflow.push_back(Items[(Head + i) % Capacity]);
++      }
++      Count = 0;
++    }
++    return !Overflow.empty();
++  }
++
++public:
++  bool empty() const { return !Count && Overflow.empty(); }
++  size_t size() const { return Count ? Count : Overflow.size(); }
++  uint32_t operator[](size_t Index) const {
++    return Count ? Items[(Head + Index) % Capacity] : Overflow[Index];
++  }
++  void push_back(uint32_t ID) {
++    if (Grow()) {
++      Overflow.push_back(ID);
++    } else {
++      Items[(Head + Count++) % Capacity] = ID;
++    }
++  }
++  void push_front(uint32_t ID) {
++    if (Grow()) {
++      Overflow.push_front(ID);
++    } else {
++      Head = (Head + Capacity - 1) % Capacity;
++      Items[Head] = ID;
++      ++Count;
++    }
++  }
++  uint32_t& back() { return Count ? Items[(Head + Count - 1) % Capacity] : Overflow.back(); }
++  void pop_back() {
++    if (Count) {
++      --Count;
++    } else {
++      Overflow.pop_back();
++    }
++  }
++};
++
+ struct ControlFlowGraph {
+-  fextl::vector<BlockInfo> BlockMap;
++  BlockInfo Small[4] {};
++  fextl::vector<BlockInfo> Large;
++  std::span<BlockInfo> BlockMap;
+   IRListView& IR;
+
+-  void Init(fextl::deque<uint32_t>& Worklist, uint32_t BlockCount) {
+-    BlockMap.resize(BlockCount);
++  void Init(BlockWorklist& Worklist, uint32_t BlockCount) {
++    if (BlockCount <= std::size(Small)) {
++      BlockMap = {Small, BlockCount};
++    } else {
++      Large.resize(BlockCount);
++      BlockMap = Large;
++    }
+
+     for (unsigned ID = 0; ID < BlockCount; ++ID) {
+       // Add the block with conservative flags and already in the worklist.
+-      auto Info = BlockInfo {{}, nullptr, FLAG_ALL, true};
+-
+-      // Add some initial capacity
+-      Info.Predecessors.reserve(2);
+-
+-      BlockMap[ID] = std::move(Info);
++      BlockMap[ID].Flags = FLAG_ALL;
++      BlockMap[ID].InWorklist = true;
+       /* ⛔ ml621: the ml611 AllocWatch registration was REMOVED here. See
+        * AllocWatch.h — it produced 71.9M events / 17.2M slot collisions and its
+        * 512-line drain corrupted the exception record, killing ml620. */
+@@ -222,7 +303,7 @@
+
+   uint32_t EdgeReports {0};
+
+-  void AddWorklist(fextl::deque<uint32_t>& Worklist, uint32_t Block) {
++  void AddWorklist(BlockWorklist& Worklist, uint32_t Block) {
+     if (!IDValid(Block)) [[unlikely]] {
+       Get(Block); // accounts + reports; never dereferences out of range
+       return;     // skip this edge; the block keeps its conservative flags
+@@ -255,7 +336,7 @@
+   void Run(IREmitter* IREmit) override;
+
+ private:
+-  FlagInfo Classify(IROp_Header* Node);
++  FlagInfo ClassifySpecial(IROp_Header* Node);
+   unsigned FlagsForCondClassType(CondClass Cond);
+   bool EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp);
+   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
+@@ -445,12 +526,7 @@
+   return ret;
+ }();
+
+-FlagInfo DeadFlagCalculationEliminination::Classify(IROp_Header* IROp) {
+-  FlagInfo Info = FlagInfos[IROp->Op];
+-  if (!Info.Special()) {
+-    return Info;
+-  }
+-
++FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
+   switch (IROp->Op) {
+   case OP_NZCVSELECT:
+   case OP_NZCVSELECTINCREMENT: {
+@@ -731,7 +807,10 @@
+       // This order is important: instructions that read-modify-write flags
+       // (like adcs) first read flags, then write flags. Since we're iterating
+       // the block backwards, that means we handle the write first.
+-      struct FlagInfo Info = Classify(IROp);
++      FlagInfo Info = FlagInfos[IROp->Op];
++      if (Info.Special()) {
++        Info = ClassifySpecial(IROp);
++      }
+
+       if (!Info.Trivial()) {
+         bool Eliminated = false;
+@@ -851,7 +930,7 @@
+   FEXCORE_PROFILE_SCOPED("PassManager::DFE");
+
+   auto CurrentIR = IREmit->ViewIR();
+-  fextl::deque<uint32_t> Worklist;
++  BlockWorklist Worklist;
+
+   // Initialize CFG
+   ControlFlowGraph CFG {.IR = CurrentIR};
+@@ -917,7 +996,12 @@
+     // pointer that ProcessBlock will actually dereference.
+     uint32_t DupIDs = 0, MissingIDs = 0, NullNodes = 0, BadWorklistIDs = 0;
+     {
+-      fextl::vector<uint8_t> Seen(CFG.BlockMap.size(), 0);
++      uint8_t Small[32] {};
++      fextl::vector<uint8_t> Larger;
++      if (CFG.BlockMap.size() > sizeof(Small)) {
++        Larger.resize(CFG.BlockMap.size());
++      }
++      auto* Seen = Larger.empty() ? Small : Larger.data();
+       for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
+         auto Block = BlockHeader->C<IROp_CodeBlock>();
+         if (CFG.IDValid(Block->ID)) {
+@@ -940,7 +1024,8 @@
+       // ml611: the worklist is a separate container (deque) from BlockMap, so it
+       // can be corrupted independently. Validate every entry now, so a later
+       // failure can be attributed to propagation rather than to gather.
+-      for (uint32_t W : Worklist) {
++      for (size_t i = 0; i < Worklist.size(); ++i) {
++        const uint32_t W = Worklist[i];
+         if (!CFG.IDValid(W)) {
+           ++BadWorklistIDs;
+         }

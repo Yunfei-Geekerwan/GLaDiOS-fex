@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1059,6 +1059,10 @@
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+
+   CodeData.EntryPoints.clear();
++  // A far branch or buffer growth restarts emission at the first instruction.
++  // Discard offsets from the abandoned attempt before appending the new ones.
++  DebugData->GuestOpcodes.clear();
++  DebugData->Subblocks.clear();
+
+   // Fairly excessive buffer range to make sure we don't overflow
+   // One page baseline, plus SSANodeMultipler bytes, plus another page for guard page.
+@@ -1091,6 +1095,13 @@
+   CodeData.BlockBegin = GetCursorAddress<uint8_t*>();
+   LOGMAN_THROW_A_FMT(GetCursorOffset() == 0, "Needs to be zero");
+
++  // Each guest instruction can contribute one RIP mapping, plus each
++  // entry point. Cap speculative storage for blocks containing few markers.
++  const auto* Header = IR->GetHeader();
++  const size_t MaxMappings = static_cast<size_t>(Header->NumHostInstructions) + Header->BlockCount;
++  DebugData->GuestOpcodes.reserve(std::min<size_t>(MaxMappings, 16));
++  const bool NameSubblocks = CTX->Config.BlockJITNaming();
++
+   // Put the code header at the start of the data block.
+   ARMEmitter::BackwardLabel JITCodeHeaderLabel {};
+   (void)Bind(&JITCodeHeaderLabel);
+@@ -1200,8 +1211,12 @@
+       // [iOS-Madeira] verbose block-done log suppressed
+     }
+
+-    DebugData->Subblocks.push_back({static_cast<uint32_t>(BlockStartHostCode - CodeData.BlockBegin),
+-                                    static_cast<uint32_t>(GetCursorAddress<uint8_t*>() - BlockStartHostCode)});
++    // Only per-block symbols consume this table. Keep the guest fault map
++    // and all instruction offsets intact, independent of symbol settings.
++    if (NameSubblocks) {
++      DebugData->Subblocks.push_back({static_cast<uint32_t>(BlockStartHostCode - CodeData.BlockBegin),
++                                      static_cast<uint32_t>(GetCursorAddress<uint8_t*>() - BlockStartHostCode)});
++    }
+   }
+
+   /* perf-silenced */ // LogMan::Msg::IFmt("[iOS] Arm64JIT: IR block loop done, emitting final branches...");
