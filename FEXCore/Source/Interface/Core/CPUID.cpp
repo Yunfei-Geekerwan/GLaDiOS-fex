@@ -14,12 +14,14 @@ $end_info$
 #include <FEXCore/Core/CPUID.h>
 #include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/Utils/FileLoading.h>
+#include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/MathUtils.h>
 #include <FEXCore/fextl/string.h>
 #include <FEXHeaderUtils/Syscalls.h>
 
 #include "git_version.h"
 
+#include <cstdlib>
 #include <cstring>
 
 namespace FEXCore {
@@ -89,6 +91,18 @@ namespace ProductNames {
   static const char ARM_Blizzard_M2Pro[] = "Apple Blizzard (M2 Pro)";
   static const char ARM_Avalanche_M2Max[] = "Apple Avalanche (M2 Max)";
   static const char ARM_Blizzard_M2Max[] = "Apple Blizzard (M2 Max)";
+  static const char ARM_Sawtooth_M3[] = "Apple Sawtooth (M3)";
+  static const char ARM_Everest_M3[] = "Apple Everest (M3)";
+  static const char ARM_Sawtooth_M3Pro[] = "Apple Sawtooth (M3 Pro)";
+  static const char ARM_Everest_M3Pro[] = "Apple Everest (M3 Pro)";
+  static const char ARM_Sawtooth_M3Max[] = "Apple Sawtooth (M3 Max)";
+  static const char ARM_Everest_M3Max[] = "Apple Everest (M3 Max)";
+  static const char ARM_DonanP_M4[] = "Apple DonanP (M4)";
+  static const char ARM_DonanE_M4[] = "Apple DonanE (M4)";
+  static const char ARM_TahitiP_A18[] = "Apple TahitiP (A18)";
+  static const char ARM_TahitiE_A18[] = "Apple TahitiE (A18)";
+  static const char ARM_SotraP_M5[] = "Apple SotraP (M5)";
+  static const char ARM_SotraE_M5[] = "Apple SotraE (M5)";
   static const char ARM_AppleSilicon[] = "Apple Silicon";
 
   static const char ARM_ORYON_1[] = "Oryon-1";
@@ -187,11 +201,17 @@ void CPUIDEmu::SetupHostHybridFlag() {
   // CPU priority order
   // This is mostly arbitrary but will sort by some sort of CPU priority by performance
   // Relative list so things they will commonly end up in big.little configurations sort of relate
-  static constexpr std::array<CPUMIDR, 68> CPUMIDRs = {{
+  static constexpr std::array<CPUMIDR, 80> CPUMIDRs = {{
     // Typically big CPU cores
     {0x51, 0x002, 1, ProductNames::ARM_ORYON_3}, // Qualcomm Oryon-3
     {0x51, 0x001, 1, ProductNames::ARM_ORYON_1}, // Qualcomm Oryon-1
 
+    {0x61, 0x065, 1, ProductNames::ARM_SotraP_M5},       // Apple SotraP (M5)
+    {0x61, 0x061, 1, ProductNames::ARM_TahitiP_A18},     // Apple TahitiP (A18)
+    {0x61, 0x053, 1, ProductNames::ARM_DonanP_M4},       // Apple DonanP (M4)
+    {0x61, 0x048, 1, ProductNames::ARM_Sawtooth_M3Max},  // Apple Sawtooth (M3 Max)
+    {0x61, 0x044, 1, ProductNames::ARM_Sawtooth_M3Pro},  // Apple Sawtooth (M3 Pro)
+    {0x61, 0x042, 1, ProductNames::ARM_Sawtooth_M3},     // Apple Sawtooth (M3)
     {0x61, 0x039, 1, ProductNames::ARM_Avalanche_M2Max}, // Apple Avalanche (M2 Max)
     {0x61, 0x035, 1, ProductNames::ARM_Avalanche_M2Pro}, // Apple Avalanche (M2 Pro)
     {0x61, 0x033, 1, ProductNames::ARM_Avalanche_M2},    // Apple Avalanche (M2)
@@ -248,6 +268,12 @@ void CPUIDEmu::SetupHostHybridFlag() {
     {0x41, 0xd07, 1, ProductNames::ARM_A57}, // A57
 
     // Typically Little CPU cores
+    {0x61, 0x064, 1, ProductNames::ARM_SotraE_M5},      // Apple SotraE (M5)
+    {0x61, 0x060, 1, ProductNames::ARM_TahitiE_A18},    // Apple TahitiE (A18)
+    {0x61, 0x052, 1, ProductNames::ARM_DonanE_M4},      // Apple DonanE (M4)
+    {0x61, 0x049, 0, ProductNames::ARM_Everest_M3Max},  // Apple Everest (M3 Max)
+    {0x61, 0x045, 0, ProductNames::ARM_Everest_M3Pro},  // Apple Everest (M3 Pro)
+    {0x61, 0x043, 0, ProductNames::ARM_Everest_M3},     // Apple Everest (M3)
     {0x61, 0x038, 0, ProductNames::ARM_Blizzard_M2Max}, // Apple Blizzard (M2 Max)
     {0x61, 0x034, 0, ProductNames::ARM_Blizzard_M2Pro}, // Apple Blizzard (M2 Pro)
     {0x61, 0x032, 0, ProductNames::ARM_Blizzard_M2},    // Apple Blizzard (M2)
@@ -419,7 +445,7 @@ void CPUIDEmu::SetupHostHybridFlag() {}
 
 
 void CPUIDEmu::SetupFeatures() {
-  if (CTX->HostFeatures.SupportsAVX) {
+  if (CTX->HostFeatures.SupportsAVX()) {
     XCR0 |= XCR0_AVX;
   }
 
@@ -453,10 +479,15 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_01h(uint32_t Leaf) const {
 
   Res.eax = FAMILY_IDENTIFIER;
 
-  Res.ebx = 0 |                 // Brand index
-            (8 << 8) |          // Cache line size in bytes
-            (Cores << 16) |     // Number of addressable IDs for the logical cores in the physical CPU
-            (GetCPUID() << 24); // Local APIC ID
+  // MADEIRA ml980: the local APIC ID must be one of the `Cores` addressable IDs reported in the
+  // same register. GetCPUID() is a raw host core number that is not bounded by Cores, so a host
+  // whose MIDR list is shorter than its real core count (see WrapCPUIndex in CPUID.h) reported an
+  // APIC ID outside its own topology, and returned a different value for the same leaf depending on
+  // which core the thread happened to be on.
+  Res.ebx = 0 |                       // Brand index
+            (8 << 8) |                // Cache line size in bytes
+            (Cores << 16) |           // Number of addressable IDs for the logical cores in the physical CPU
+            (CurrentCPUIndex() << 24); // Local APIC ID
 
   const uint32_t SupportsRAND = CTX->HostFeatures.SupportsRAND || CTX->SoftwareRNGEnabled();
 
@@ -495,8 +526,9 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_01h(uint32_t Leaf) const {
 
   Res.edx = (1 << 0) |  // FPU
             (1 << 1) |  // Virtual 8086 mode enhancements
-            (1 << 2) |  // Debugging extensions
-            (1 << 3) |  // Page size extension
+            // BCD iOS, 2026-12-17: keep these features controlled by the classic CPUID overlay.
+            (0 << 2) |  // Debugging extensions
+            (0 << 3) |  // Page size extension
             (1 << 4) |  // RDTSC supported
             (1 << 5) |  // MSR supported
             (1 << 6) |  // PAE
@@ -521,7 +553,7 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_01h(uint32_t Leaf) const {
             (1 << 25) | // SSE
             (1 << 26) | // SSE2
             (0 << 27) | // Self Snoop
-            (0 << 28) | // (HTT) Max APIC IDs reserved field is valid
+            (1 << 28) | // (HTT) Max APIC IDs reserved field is valid
             (1 << 29) | // Thermal monitor
             (0 << 30) | // Reserved
             (0 << 31);  // Pending break enable
@@ -548,6 +580,10 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_02h(uint32_t Leaf) const {
 // 4: Deterministic cache parameters for each level
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_04h(uint32_t Leaf) const {
   FEXCore::CPUID::FunctionResults Res {};
+#ifdef CPUID_AMD
+  // CPUID function 4h is Intel exclusive.
+  return Res;
+#endif
   constexpr uint32_t CacheType_Data = 1;
   constexpr uint32_t CacheType_Instruction = 2;
   constexpr uint32_t CacheType_Unified = 3;
@@ -669,10 +705,13 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
     // This is due to LRCPC performance on Cortex being abysmal.
     // Only enable EnhancedREPMOVS if atomic memcpy tso emulation isn't enabled.
     const uint32_t SupportsEnhancedREPMOVS = CTX->IsMemcpyAtomicTSOEnabled() == false;
-    const uint32_t SupportsVPCLMULQDQ = CTX->HostFeatures.SupportsPMULL_128Bit && SupportsAVX();
+    const uint32_t SupportsVPCLMULQDQ = CTX->HostFeatures.SupportsPMULL_128Bit && SupportsAVX2();   // BCD: 256-bit, hidden with AVX2
     const uint32_t SupportsWFXT = CTX->HostFeatures.SupportsWFXT;
 
     const uint32_t SupportsRAND = CTX->HostFeatures.SupportsRAND || CTX->SoftwareRNGEnabled();
+    // When the X87 FIP feature is enabled, we update the state pointers on every instruction.
+    // We don't even update them on exception so this isn't quite true the other way anyway.
+    const uint32_t X87DataPtrExcept = (CTX->Config.JITFeatures & FEXCore::Config::JITFeatures::ENABLEX87FIP) == 0;
 
     // Number of subfunctions
     // TODO: For now, subfunction 1 only exposes AVX-VNNI so we make it conditional
@@ -683,8 +722,8 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
               (0 << 2) |                       // SGX
               (SupportsAVX() << 3) |           // BMI1
               (0 << 4) |                       // Intel Hardware Lock Elison
-              (SupportsAVX() << 5) |           // AVX2 support
-              (1 << 6) |                       // FPU data pointer updated only on exception
+              (SupportsAVX2() << 5) |           // AVX2 support
+              (X87DataPtrExcept << 6) |        // FPU data pointer updated only on exception
               (1 << 7) |                       // SMEP support
               (SupportsAVX() << 8) |           // BMI2
               (SupportsEnhancedREPMOVS << 9) | // Enhanced REP MOVSB/STOSB
@@ -720,7 +759,7 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
               (0 << 6) |                                // AVX512-VBMI2
               (0 << 7) |                                // CET shadow stack
               (0 << 8) |                                // GFNI
-              (CTX->HostFeatures.SupportsAES256 << 9) | // VAES
+              ((CTX->HostFeatures.SupportsAES256 && !HideAVX2) << 9) | // VAES (BCD: hidden with AVX2)
               (SupportsVPCLMULQDQ << 10) |              // VPCLMULQDQ
               (0 << 11) |                               // AVX512-VNNI
               (0 << 12) |                               // AVX512-BITALG
@@ -758,7 +797,7 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
               (0 << 11) |                  // rtm-always-abort
               (0 << 12) |                  // Reserved
               (0 << 13) |                  // TSX Force Abort (TSX will force abort if attempted)
-              (0 << 14) |                  // SERIALIZE instruction
+              (1 << 14) |                  // SERIALIZE instruction
               ((Hybrid ? 1U : 0U) << 15) | // Hybrid
               (0 << 16) |                  // TSXLDTRK (TSX Suspend load address tracking) - Allows untracked memory loads inside TSX region
               (0 << 17) |                  // Reserved
@@ -777,38 +816,41 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
               (0 << 30) |                  // Arch capabilities - MSR module specific
               (0 << 31);                   // SSBD - Speculative Store Bypass Disable
   } else if (Leaf == 1) {
-    Res.eax = (0U << 0) |              // SHA512
-              (0U << 1) |              // SM3
-              (0U << 2) |              // SM4
-              (0U << 3) |              // RAO_INT
-              (SupportsAVXVNNI << 4) | // AVX_VNNI
-              (0U << 5) |              // AVX512_BF16
-              (0U << 6) |              // LASS (Linear Address Space Separation)
-              (0U << 7) |              // CMPCCXADD
-              (0U << 8) |              // ARCH_PERFMON_EXT
-              (0U << 9) |              // Reserved
-              (0U << 10) |             // FAST_REP_MOVSB
-              (0U << 11) |             // FAST_REP_STOSB
-              (0U << 12) |             // FAST_REP_CMPSB_SCASB
-              (0U << 13) |             // Reserved
-              (0U << 14) |             // Reserved
-              (0U << 15) |             // Reserved
-              (0U << 16) |             // Reserved
-              (0U << 17) |             // FRED (Flexible Return and Event Delivery)
-              (0U << 18) |             // LKGS (Load into Kernel GS Base)
-              (0U << 19) |             // WRMSRNS
-              (0U << 20) |             // NMI_SRC
-              (0U << 21) |             // AMX_FP16
-              (0U << 22) |             // HRESET
-              (0U << 23) |             // AVX_IFMA
-              (0U << 24) |             // Reserved
-              (0U << 25) |             // Reserved
-              (0U << 26) |             // LAM (Linear Address Masking)
-              (0U << 27) |             // MSRLIST
-              (0U << 28) |             // Reserved
-              (0U << 29) |             // Reserved
-              (0U << 30) |             // INVD_DISABLE_POST_BIOS_DONE
-              (0U << 31);              // MOVRS
+    const uint32_t SupportsAVXConvert = SupportsAVX() && CTX->HostFeatures.SupportsBF16;
+    const uint32_t SupportsAVXIFMA = SupportsAVX() && CTX->HostFeatures.SupportsSVE();
+
+    Res.eax = (0U << 0) |               // SHA512
+              (0U << 1) |               // SM3
+              (0U << 2) |               // SM4
+              (0U << 3) |               // RAO_INT
+              (SupportsAVXVNNI << 4) |  // AVX_VNNI
+              (0U << 5) |               // AVX512_BF16
+              (0U << 6) |               // LASS (Linear Address Space Separation)
+              (0U << 7) |               // CMPCCXADD
+              (0U << 8) |               // ARCH_PERFMON_EXT
+              (0U << 9) |               // Reserved
+              (0U << 10) |              // FAST_REP_MOVSB
+              (0U << 11) |              // FAST_REP_STOSB
+              (0U << 12) |              // FAST_REP_CMPSB_SCASB
+              (0U << 13) |              // Reserved
+              (0U << 14) |              // Reserved
+              (0U << 15) |              // Reserved
+              (0U << 16) |              // Reserved
+              (1U << 17) |              // FRED (Flexible Return and Event Delivery)
+              (0U << 18) |              // LKGS (Load into Kernel GS Base)
+              (0U << 19) |              // WRMSRNS
+              (0U << 20) |              // NMI_SRC
+              (0U << 21) |              // AMX_FP16
+              (0U << 22) |              // HRESET
+              (SupportsAVXIFMA << 23) | // AVX_IFMA
+              (0U << 24) |              // Reserved
+              (0U << 25) |              // Reserved
+              (0U << 26) |              // LAM (Linear Address Masking)
+              (0U << 27) |              // MSRLIST
+              (0U << 28) |              // Reserved
+              (0U << 29) |              // Reserved
+              (0U << 30) |              // INVD_DISABLE_POST_BIOS_DONE
+              (0U << 31);               // MOVRS
 
     // Bits 4-31 currently reserved.
     Res.ebx = (0U << 0) | // PPIN
@@ -825,31 +867,31 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_07h(uint32_t Leaf) const {
               (0U << 5);  // MSR_IMM
 
     // Bits 25-31 also reserved.
-    Res.edx = (0U << 0) |  // Reserved
-              (0U << 1) |  // Reserved
-              (0U << 2) |  // Reserved
-              (0U << 3) |  // Reserved
-              (0U << 4) |  // AVX_VNNI_INT8
-              (0U << 5) |  // AVX_NE_CONVERT
-              (0U << 6) |  // Reserved
-              (0U << 7) |  // Reserved
-              (0U << 8) |  // AMX_COMPLEX
-              (0U << 9) |  // Reserved
-              (0U << 10) | // AVX_VNNI_INT16
-              (0U << 11) | // Reserved
-              (0U << 12) | // Reserved
-              (0U << 13) | // UTMR (User-timer events)
-              (0U << 14) | // PREFETCHI
-              (0U << 15) | // USER_MSR
-              (0U << 16) | // Reserved
-              (0U << 17) | // UIRET_UIF
-              (0U << 18) | // CET_SSS
-              (0U << 19) | // AVX10
-              (0U << 20) | // Reserved
-              (0U << 21) | // APX_F
-              (0U << 22) | // SEC-TEE_ATTESTATION
-              (0U << 23) | // MWAIT
-              (0U << 24);  // SLSM (Static LSM)
+    Res.edx = (0U << 0) |                 // Reserved
+              (0U << 1) |                 // Reserved
+              (0U << 2) |                 // Reserved
+              (0U << 3) |                 // Reserved
+              (SupportsAVXVNNI << 4) |    // AVX_VNNI_INT8
+              (SupportsAVXConvert << 5) | // AVX_NE_CONVERT
+              (0U << 6) |                 // Reserved
+              (0U << 7) |                 // Reserved
+              (0U << 8) |                 // AMX_COMPLEX
+              (0U << 9) |                 // Reserved
+              (SupportsAVXVNNI << 10) |   // AVX_VNNI_INT16
+              (0U << 11) |                // Reserved
+              (0U << 12) |                // Reserved
+              (0U << 13) |                // UTMR (User-timer events)
+              (0U << 14) |                // PREFETCHI
+              (0U << 15) |                // USER_MSR
+              (0U << 16) |                // Reserved
+              (0U << 17) |                // UIRET_UIF
+              (0U << 18) |                // CET_SSS
+              (0U << 19) |                // AVX10
+              (0U << 20) |                // Reserved
+              (0U << 21) |                // APX_F
+              (0U << 22) |                // SEC-TEE_ATTESTATION
+              (0U << 23) |                // MWAIT
+              (0U << 24);                 // SLSM (Static LSM)
   } else if (Leaf == 2) {
     // All bits are reserved except for EDX
     Res.eax = 0;
@@ -934,8 +976,10 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_15h(uint32_t Leaf) const {
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_1Ah(uint32_t Leaf) const {
   FEXCore::CPUID::FunctionResults Res {};
   if (Hybrid) {
-    uint32_t CPU = GetCPUID();
-    auto& Data = PerCPUData[CPU];
+    // MADEIRA ml980: bounded subscript, same reason as the brand-string leaves. Unreachable on a
+    // host that reports a single MIDR (Hybrid needs two differing ones) but wrong in exactly the
+    // same way if it ever is reached.
+    auto& Data = PerCPUData[CurrentCPUIndex()];
     // 0x40 is a big CPU
     // 0x20 is a little CPU
     Res.eax |= (Data.IsBig ? 0x40 : 0x20) << 24;
@@ -992,7 +1036,7 @@ static_assert(GitString.size() < 32);
 // Hypervisor CPUID information leaf
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_4000_0001h(uint32_t Leaf) const {
   FEXCore::CPUID::FunctionResults Res {};
-  constexpr uint32_t MaximumSubLeafNumber = 2;
+  constexpr uint32_t MaximumSubLeafNumber = 10;
   if (Leaf == 0) {
     // EAX[3:0] Is the host architecture that FEX is running under
 #ifdef ARCHITECTURE_x86_64
@@ -1013,6 +1057,37 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_4000_0001h(uint32_t Leaf) con
     memcpy(&Res, GitString.data(), std::min<size_t>(GitString.size(), sizeof(FEXCore::CPUID::FunctionResults)));
   } else if (Leaf == 2) {
     memcpy(&Res, GitString.data() + 16, std::min<size_t>(std::max<ssize_t>(0, GitString.size() - 16), sizeof(FEXCore::CPUID::FunctionResults)));
+  } else if (Leaf == 3) {
+    // ISAR0, ISAR1
+    memcpy(&Res.eax, &ARMRegisters.ISAR0, sizeof(uint64_t));
+    memcpy(&Res.ecx, &ARMRegisters.ISAR1, sizeof(uint64_t));
+  } else if (Leaf == 4) {
+    // ISAR2, ISAR3
+    memcpy(&Res.eax, &ARMRegisters.ISAR2, sizeof(uint64_t));
+    memcpy(&Res.ecx, &ARMRegisters.ISAR3, sizeof(uint64_t));
+  } else if (Leaf == 5) {
+    // MMFR0, MMFR1
+    memcpy(&Res.eax, &ARMRegisters.MMFR0, sizeof(uint64_t));
+    memcpy(&Res.ecx, &ARMRegisters.MMFR1, sizeof(uint64_t));
+  } else if (Leaf == 6) {
+    // MMFR2, MMFR3
+    memcpy(&Res.eax, &ARMRegisters.MMFR2, sizeof(uint64_t));
+    memcpy(&Res.ecx, &ARMRegisters.MMFR3, sizeof(uint64_t));
+  } else if (Leaf == 7) {
+    // PFR0, PFR1
+    memcpy(&Res.eax, &ARMRegisters.PFR0, sizeof(uint64_t));
+    memcpy(&Res.ecx, &ARMRegisters.PFR1, sizeof(uint64_t));
+  } else if (Leaf == 8) {
+    // PFR2, DCZID
+    memcpy(&Res.eax, &ARMRegisters.PFR2, sizeof(uint64_t));
+    memcpy(&Res.ecx, &ARMRegisters.DCZID, sizeof(uint64_t));
+  } else if (Leaf == 9) {
+    // ZFR0, SMFR0
+    memcpy(&Res.eax, &ARMRegisters.ZFR0, sizeof(uint64_t));
+    memcpy(&Res.ecx, &ARMRegisters.SMFR0, sizeof(uint64_t));
+  } else if (Leaf == 10) {
+    // CTR, Reserved
+    memcpy(&Res.eax, &ARMRegisters.CTR, sizeof(uint64_t));
   }
 
   return Res;
@@ -1109,7 +1184,7 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0001h(uint32_t Leaf) con
             (1 << 23) |                               // MMX
             (1 << 24) |                               // FXSAVE/FXRSTOR
             (1 << 25) |                               // FXSAVE/FXRSTOR Optimizations
-            (1 << 26) |                               // 1 gigabit pages
+            (0 << 26) |                               // 1 gigabit pages
             (SUPPORTS_RDTSCP << 27) |                 // RDTSCP
             (0 << 28) |                               // Reserved
             (1 << 29) |                               // Long Mode
@@ -1119,28 +1194,31 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0001h(uint32_t Leaf) con
 }
 
 // Processor brand string
+// MADEIRA ml980: CurrentCPUIndex(), not GetCPUID(). GetCPUID() is a HOST core number and is not
+// bounded by PerCPUData.size(); these three overloads dereference Data.ProductName, so an
+// out-of-range subscript is a wild-pointer strlen(). See WrapCPUIndex in CPUID.h.
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0002h(uint32_t Leaf) const {
-  return Function_8000_0002h(Leaf, GetCPUID());
+  return Function_8000_0002h(Leaf, CurrentCPUIndex());
 }
 
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0003h(uint32_t Leaf) const {
-  return Function_8000_0003h(Leaf, GetCPUID());
+  return Function_8000_0003h(Leaf, CurrentCPUIndex());
 }
 
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0004h(uint32_t Leaf) const {
-  return Function_8000_0004h(Leaf, GetCPUID());
+  return Function_8000_0004h(Leaf, CurrentCPUIndex());
 }
 
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0002h(uint32_t Leaf, uint32_t CPU) const {
   FEXCore::CPUID::FunctionResults Res {};
-  auto& Data = PerCPUData[CPU];
+  auto& Data = PerCPUData[std::min<uint32_t>(CPU, PerCPUData.size() - 1)];
   memcpy(&Res, Data.ProductName, std::min(strlen(Data.ProductName), sizeof(FEXCore::CPUID::FunctionResults)));
   return Res;
 }
 
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0003h(uint32_t Leaf, uint32_t CPU) const {
   FEXCore::CPUID::FunctionResults Res {};
-  auto& Data = PerCPUData[CPU];
+  auto& Data = PerCPUData[std::min<uint32_t>(CPU, PerCPUData.size() - 1)];
   const auto RemainingStringSize = std::max<ssize_t>(0, strlen(Data.ProductName) - 16);
   memcpy(&Res, Data.ProductName + 16, std::min<size_t>(RemainingStringSize, sizeof(FEXCore::CPUID::FunctionResults)));
   return Res;
@@ -1148,7 +1226,7 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0003h(uint32_t Leaf, uin
 
 FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0004h(uint32_t Leaf, uint32_t CPU) const {
   FEXCore::CPUID::FunctionResults Res {};
-  auto& Data = PerCPUData[CPU];
+  auto& Data = PerCPUData[std::min<uint32_t>(CPU, PerCPUData.size() - 1)];
   const auto RemainingStringSize = std::max<ssize_t>(0, strlen(Data.ProductName) - 32);
   memcpy(&Res, Data.ProductName + 32, std::min<size_t>(RemainingStringSize, sizeof(FEXCore::CPUID::FunctionResults)));
   return Res;
@@ -1235,9 +1313,9 @@ FEXCore::CPUID::FunctionResults CPUIDEmu::Function_8000_0008h(uint32_t Leaf) con
             (CTX->HostFeatures.SupportsCLZERO << 0); // CLZERO support
 
   uint32_t CoreCount = Cores - 1;
-  Res.ecx = (0 << 16) |                    // PerfTscSize: Performance timestamp count size
-            (std::bit_ceil(Cores) << 12) | // ApicIdSize: Number of bits in ApicID
-            (CoreCount << 0);              // Count count subtract one
+  Res.ecx = (0 << 16) |                                    // PerfTscSize: Performance timestamp count size
+            (FEXCore::ilog2(std::bit_ceil(Cores)) << 12) | // ApicIdSize: Number of bits in ApicID
+            (CoreCount << 0);                              // Count count subtract one
 
   return Res;
 }
@@ -1368,10 +1446,26 @@ CPUIDEmu::CPUIDEmu(const FEXCore::Context::ContextImpl* ctx)
 
   SetupFeatures();
 
+  // BCD: MADEIRA_FEX_AVX=2, AVX without AVX2 (see HideAVX2 in CPUID.h). Exactly "2"; "1" and unset are unchanged.
+  if (const char* Avx = getenv("MADEIRA_FEX_AVX"); Avx && Avx[0] == '2' && Avx[1] == '\0' && SupportsAVX()) {
+    HideAVX2 = true;
+    LogMan::Msg::IFmt("[fex-avx] MADEIRA_FEX_AVX=2: CPUID reports AVX, not AVX2 (VAES and VPCLMULQDQ hidden too)");
+  }
+
 #ifdef ARCHITECTURE_arm64
   if (SupportsCPUIndexInTPIDRRO) {
     GetCPUID = GetCPUID_TPIDRRO;
   }
 #endif
+
+  /* MADEIRA ml980: one line naming the two numbers that have to agree, because nothing else in a
+   * log does. `entries' is PerCPUData.size() (= HostFeatures.CPUMIDRs.size()); `host cpu' is what
+   * GetCPUID() answers right now. The brand-string leaves (0x8000'0002..4) and the hybrid leaf
+   * (0x1A) subscript the table with the second number, so when entries < the machine's real core
+   * count every such CPUID from a thread on a higher core used to read past the end of the table --
+   * see WrapCPUIndex in CPUID.h. Printed once per process, at construction. */
+  LogMan::Msg::EFmt("[cpuid] ml980 PerCPUData entries={} host cpu now={} source={} -- brand-string/hybrid leaves "
+                    "subscript the table with the host cpu index; indices are wrapped into range",
+                    PerCPUData.size(), GetCPUID(), SupportsCPUIndexInTPIDRRO ? "TPIDRRO_EL0" : "getcpu");
 }
 } // namespace FEXCore

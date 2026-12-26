@@ -10,6 +10,7 @@ $end_info$
 #include "Interface/Core/LookupCache.h"
 
 #include "Interface/Core/JIT/JITClass.h"
+#include "Interface/Core/JIT/DebugData.h"
 
 #include <FEXCore/Core/Thunks.h>
 #include <FEXCore/Core/X86Enums.h>
@@ -46,6 +47,36 @@ DEF_OP(CallbackReturn) {
 DEF_OP(ExitFunction) {
   auto Op = IROp->C<IR::IROp_ExitFunction>();
 
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  /* madeira-bcd: guest branch history v1. Executed exits, not a stack scan.
+   * Reserved TMP1-3 only; ADD/AND/loads/stores leave guest NZCV untouched.
+   * Save the real target and the last mapped guest opcode; commit Serial last. */
+  if (FEXCore::Core::IosGuestBranchTraceEnabled) {
+    using Frame = FEXCore::Core::CpuStateFrame;
+    constexpr auto History = offsetof(Frame, IosGuestBranchHistory);
+    constexpr auto Edges = History + offsetof(Frame::IosGuestBranchHistoryType, Edges);
+    ldr(TMP2, STATE, History + 8);
+    and_(ARMEmitter::Size::i64Bit, TMP3, TMP2, 7);
+    add(TMP3, STATE, TMP3, ARMEmitter::ShiftType::LSL, 5);
+    uint64_t Target;
+    if (IsInlineConstant(Op->NewRIP, &Target) || IsInlineEntrypointOffset(Op->NewRIP, &Target)) {
+      InsertGuestRIPMove(TMP1, Target);
+      str(TMP1, TMP3, Edges + 8);
+    } else {
+      str(GetReg(Op->NewRIP).X(), TMP3, Edges + 8);
+    }
+    const uint64_t Source = DebugData->GuestOpcodes.empty() ? 0 : Entry + DebugData->GuestOpcodes.back().GuestEntryOffset;
+    InsertGuestRIPMove(TMP1, Source);
+    str(TMP1, TMP3, Edges);
+    ldr(TMP1, STATE, offsetof(Frame, State.InlineJITBlockHeader));
+    str(TMP1, TMP3, Edges + 16);
+    movz(ARMEmitter::Size::i64Bit, TMP1, static_cast<uint64_t>(Op->Hint));
+    str(TMP1, TMP3, Edges + 24);
+    add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1);
+    str(TMP2, STATE, History + 8);
+  }
+#endif
+
   ResetStack();
 
   if (CTX->HostFeatures.IsInstCountCI) [[unlikely]] {
@@ -81,7 +112,9 @@ DEF_OP(ExitFunction) {
   if (IsInlineConstant(Op->NewRIP, &NewRIP) || IsInlineEntrypointOffset(Op->NewRIP, &NewRIP)) {
 #ifdef ARCHITECTURE_arm64ec
     if (NewRIP < EC_CODE_BITMAP_MAX_ADDRESS && RtlIsEcCode(NewRIP)) {
-      str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+      if (CallRetStackUsed()) {
+        str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+      }
       add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
       if (Op->PatchSiteAddress) {
         InsertGuestPatchableMove(RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE, EC_CALL_CHECKER_PC_REG, NewRIP, Op->PatchSiteAddress,
@@ -90,7 +123,17 @@ DEF_OP(ExitFunction) {
         InsertGuestRIPMove(EC_CALL_CHECKER_PC_REG, NewRIP);
       }
       ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
+#ifdef FEX_IOS_HOST
+      if (Op->Hint == IR::BranchHint::Call && IosEcReturnWithRet) {
+        // Push the return-address predictor entry the RET in EnterEC pops (IosEcReturnWithRet in
+        // Arm64Emitter.h). ExitFunctionEC loads LR itself on every path that uses it.
+        blr(TMP2);
+      } else {
+        br(TMP2);
+      }
+#else
       br(TMP2);
+#endif
     } else {
 #endif
       // In order to support direct branches without constantly hitting the L1 cache, we emit a call to a block linker,
@@ -166,7 +209,56 @@ DEF_OP(ExitFunction) {
       ARMEmitter::ForwardLabel l_BranchHost;
       ARMEmitter::ForwardLabel l_CallReturn;
       if (Op->Hint == IR::BranchHint::Call) {
-        if (!Op->CallReturnBlock.IsInvalid()) {
+#ifdef ARCHITECTURE_arm64ec
+        if (CallRetStackUsed()) {
+          // iOS-Madeira 2026-05-13: REG_CALLRET_SP (x17) gets clobbered when a
+          // previous BLR returns from native ARM64EC code (DXMT vtable methods,
+          // ARM64EC entry thunks). Reload from State.callret_sp before pushing
+          // the call-return frame so we don't stp to wherever x17 was left.
+          ldr(REG_CALLRET_SP, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+          // iOS-Madeira 2026-05-18: inline bounds-guard (Tier-2). iOS doesn't
+          // honor PAGE_NOACCESS on the callret stack's guard pages, so the
+          // SEH-driven HandleAccessViolation never resets the stack on
+          // underflow. Detect-and-reset inline before the `stp` to keep stack
+          // pointer in-range. Uses TMP1 as scratch; adr below re-initializes it.
+          ARMEmitter::ForwardLabel l_callret_ok;
+          /* iOS-Madeira ml263: the >>24 test only fires when the pointer leaves the
+           * ENTIRE 16MB region, so a large-but-in-range leak sails straight through.
+           * Measured on the CEF webhelper thread:
+           *   tid 0098 sp-base=0x2c8c40 -> 1.1MB pushed  (~36,000 nested calls)
+           *   tid 0078 sp-base=0x132900 -> 2.75MB pushed (~90,000 nested calls)
+           * while those threads' GUEST stacks had used only 2,264 and 10,008 bytes. 36,000
+           * nested calls cannot exist in 2.2KB of stack (every x86 CALL pushes >=8 bytes),
+           * so entries are pushed and never popped -- non-local exits (SEH unwind, C++
+           * throw) skip the guest RETs, and CEF init throws constantly.
+           *
+           * Bound it to a 4MB window CENTRED on DefaultLocation (base + 4MB): test
+           * (sp - (base + 2MB)) >> 22, so sp-base must stay in [2MB, 6MB). Caps pushes at
+           * ~131,072 entries (~65,536 nested calls), far beyond any real program.
+           *
+           * Resetting is SAFE, not a papering-over: this stack is purely a return-address
+           * PREDICTOR. A stale or missing entry fails the `sub TMP1, TMP1, RipReg` compare
+           * and falls through to the L1 lookup, which is always correct. A reset costs
+           * mispredictions, nothing else. */
+          ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp_base));
+          add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 0x200000);
+          sub(ARMEmitter::Size::i64Bit, TMP1, REG_CALLRET_SP, TMP1);
+          lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 22);
+          (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_callret_ok);
+          ldr(REG_CALLRET_SP, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp_base));
+          add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x400000);
+          (void)Bind(&l_callret_ok);
+        }
+#endif
+        if (!CallRetStackUsed()) {
+          // Nothing reads the call-ret shadow stack in this module (see CallRetStackUsed in
+          // Arm64Emitter.h), so there is no push. The adr stays: it is the known-call marker that
+          // ExitFunctionLink looks for to relink this callsite as a `bl`.
+          if (!Op->CallReturnBlock.IsInvalid()) {
+            PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+            (void)adr(TMP1, &l_CallReturn);
+          }
+        } else if (!Op->CallReturnBlock.IsInvalid()) {
           auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
           PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
           (void)adr(TMP1, &l_CallReturn);
@@ -174,6 +266,14 @@ DEF_OP(ExitFunction) {
         } else {
           stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
         }
+#ifdef ARCHITECTURE_arm64ec
+        if (CallRetStackUsed()) {
+          /* Write back post-push x17 so dispatcher LoopTop's reload picks
+           * up the new top. Without this, in-register PUSH changes get
+           * lost on next dispatcher iteration and the entry leaks. */
+          str(REG_CALLRET_SP, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+        }
+#endif
       } else if (Op->Hint == IR::BranchHint::CheckTF) {
         ARMEmitter::ForwardLabel TFUnset;
         ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
@@ -195,12 +295,74 @@ DEF_OP(ExitFunction) {
     ARMEmitter::ForwardLabel SkipFullLookup;
     auto RipReg = GetReg(Op->NewRIP);
 
-    if (Op->Hint == IR::BranchHint::Return) {
+#ifndef FEX_CALLRET_STACK_UNUSED
+    if (Op->Hint == IR::BranchHint::Return && CallRetStackUsed()) {
       // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)
+#ifdef ARCHITECTURE_arm64ec
+      // iOS-Madeira 2026-05-15: POP-side x17 reload + state sync. ARM64EC
+      // native returns clobber x17, so we reload from State.callret_sp
+      // before popping. AND we write back the post-pop value to State so
+      // the dispatcher LoopTop's reload (line 134 of Dispatcher.cpp) sees
+      // the updated stack pointer. Without this writeback, in-register
+      // pop changes are lost on next dispatcher iteration — quantified
+      // as ~1 leaked callret entry per block dispatch on Thumper FMOD.
+      ldr(REG_CALLRET_SP, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+      // iOS-Madeira 2026-05-18: inline bounds-guard (Tier-2) — see CALL push
+      // site for rationale. Reset to DefaultLocation if OOB before ldp.
+      {
+        ARMEmitter::ForwardLabel l_callret_ok;
+        /* iOS-Madeira ml263: tightened to a 4MB window -- see the first CALL push site. */
+        ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp_base));
+        add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 0x200000);
+        sub(ARMEmitter::Size::i64Bit, TMP1, REG_CALLRET_SP, TMP1);
+        lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 22);
+        (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_callret_ok);
+        ldr(REG_CALLRET_SP, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp_base));
+        add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x400000);
+        (void)Bind(&l_callret_ok);
+      }
+#endif
       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
+#ifdef ARCHITECTURE_arm64ec
+      str(REG_CALLRET_SP, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+#endif
       sub(TMP1, TMP1, RipReg.X());
+#ifdef FEX_IOS_HOST
+      /* iOS-Madeira ml305 (tasks #42 / #51 / #52): DO NOT TRUST THE CALL-RET PREDICTION ON iOS.
+       *
+       * Taking this shortcut means `br TMP2`, where TMP2 is the HOST half of the popped entry -- an
+       * intra-block `adr(&l_CallReturn)` label recorded by the CALL push above. That is only safe if
+       * the popped entry actually belongs to this return. Upstream can assume it does because an
+       * unbalanced stack eventually walks into a guard page and CallRetStack::HandleAccessViolation
+       * resets it. On iOS that SEGV NEVER FIRES -- Wine's VirtualAlloc(MEM_RESERVE, PAGE_NOACCESS)
+       * does not enforce NOACCESS here, which is the whole reason the inline bounds-guard above
+       * exists -- so stale entries accumulate without bound inside the guard window and a RET can
+       * pop an entry belonging to an unrelated, long-abandoned call.
+       *
+       * When such a stale entry's guest_ret COINCIDENTALLY equals the real return address, the cbz
+       * fires and we branch into the middle of a DIFFERENT block at its l_CallReturn label, with
+       * this block's register state. Measured evidence for exactly that:
+       *   ml304  GuestRIP 0x1561b540c, InlineJITBlockHeader 0x1561b53e0  -> host PC +0x2c into block
+       *   ml298  GuestRIP 0x15621c354, InlineJITBlockHeader 0x15621b0a0  -> host PC +0x12b4 into block
+       * both in FEX's own EC_CODE tail, both absent from every guest GPR ([bogus-regs]), and with
+       * 79,880 leaked entries live (sp-base 2.78MB, inside [2MB,6MB) so the guard stayed silent).
+       *
+       * Dropping the shortcut is SEMANTICALLY SAFE by this file's own reasoning: the call-ret stack
+       * is "purely a return-address PREDICTOR", and "a stale or missing entry fails the compare and
+       * falls through to the L1 lookup, which is always correct". We keep the ldp POP and the
+       * State.callret_sp writeback so stack balance is completely unchanged -- only the act of
+       * trusting TMP2 goes away. Cost is a mispredict per guest RET (an L1 lookup instead of a
+       * direct branch), so this is a real throughput hit worth measuring on Thumper.
+       *
+       * A/B either way: if the [iOS-bogusrip] hits disappear, the predictor was the source and this
+       * becomes the fix; if they persist unchanged, the predictor is exonerated and a large suspect
+       * is eliminated for one run. */
+      (void)SkipFullLookup;
+#else
       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+#endif
     }
+#endif // !FEX_CALLRET_STACK_UNUSED
 
     // L1 Cache
     ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
@@ -221,7 +383,33 @@ DEF_OP(ExitFunction) {
     (void)Bind(&SkipFullLookup);
     if (Op->Hint == IR::BranchHint::Call) {
       ARMEmitter::ForwardLabel l_CallReturn;
-      if (!Op->CallReturnBlock.IsInvalid()) {
+#ifdef ARCHITECTURE_arm64ec
+      if (CallRetStackUsed()) {
+        // iOS-Madeira 2026-05-13: see note above — reload REG_CALLRET_SP (x17)
+        // from State.callret_sp before pushing the call-return frame, since
+        // native ARM64EC returns leave x17 pointing at an arbitrary RX page.
+        ldr(REG_CALLRET_SP, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+        // iOS-Madeira 2026-05-18: inline bounds-guard (Tier-2). Same as
+        // linked-path CALL push.
+        ARMEmitter::ForwardLabel l_callret_ok;
+        /* iOS-Madeira ml263: tightened to a 4MB window -- see the first CALL push site. */
+        ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp_base));
+        add(ARMEmitter::Size::i64Bit, TMP1, TMP1, 0x200000);
+        sub(ARMEmitter::Size::i64Bit, TMP1, REG_CALLRET_SP, TMP1);
+        lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 22);
+        (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_callret_ok);
+        ldr(REG_CALLRET_SP, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp_base));
+        add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x400000);
+        (void)Bind(&l_callret_ok);
+      }
+#endif
+      if (!CallRetStackUsed()) {
+        // No shadow-stack push in this module; this callsite is a register blr that is never
+        // backpatched, so no marker is needed either.
+        if (!Op->CallReturnBlock.IsInvalid()) {
+          PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+        }
+      } else if (!Op->CallReturnBlock.IsInvalid()) {
         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
         PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
         (void)adr(TMP1, &l_CallReturn);
@@ -229,6 +417,12 @@ DEF_OP(ExitFunction) {
       } else {
         stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
       }
+#ifdef ARCHITECTURE_arm64ec
+      if (CallRetStackUsed()) {
+        /* Write back post-push x17 so dispatcher LoopTop reload sees it. */
+        str(REG_CALLRET_SP, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+      }
+#endif
       blr(TMP2);
       (void)Bind(&l_CallReturn);
     } else if (Op->Hint == IR::BranchHint::Return) {
@@ -285,6 +479,9 @@ DEF_OP(CondJump) {
 DEF_OP(Syscall) {
   SpillStaticRegs(TMP1);
 
+  // Not coming back.
+  ResetStack();
+
   // Jump to the syscall dispatch handler. We won't return after this.
   ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.ThreadDispatchSyscallHandler));
   br(TMP1);
@@ -322,7 +519,7 @@ DEF_OP(Thunk) {
 
 DEF_OP(ValidateCode) {
   auto Op = IROp->C<IR::IROp_ValidateCode>();
-  auto Base = GetReg(Op->Address).X();
+  auto Base = GetGuestMemReg(Op->Address).X();
   int len = Op->CodeLength;
 
   const auto Dst = GetReg(Node);
@@ -376,6 +573,9 @@ DEF_OP(ThreadRemoveCodeEntry) {
 
   SpillStaticRegs(TMP1);
 
+  // Not coming back.
+  ResetStack();
+
   // Store the new RIP to go to.
   str(GetReg(Op->NewRIP).X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
 
@@ -395,45 +595,15 @@ DEF_OP(ThreadRemoveCodeEntry) {
 DEF_OP(CPUID) {
   auto Op = IROp->C<IR::IROp_CPUID>();
 
-  isb();
-  mov(ARMEmitter::Size::i64Bit, TMP2, GetReg(Op->Function));
-  mov(ARMEmitter::Size::i64Bit, TMP3, GetReg(Op->Leaf));
+  SpillStaticRegs(TMP1);
 
-  PushDynamicRegs(TMP4);
-  SpillStaticRegs(TMP4);
+  // Not coming back.
+  ResetStack();
 
-  // x0 = CPUID Handler
-  // x1 = CPUID Function
-  // x2 = CPUID Leaf
-  ldr(ARMEmitter::XReg::x0, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.CPUIDObj));
-  ldr(ARMEmitter::XReg::x3, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.CPUIDFunction));
-
-  if (!TMP_ABIARGS) {
-    mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, TMP2);
-    mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r2, TMP3);
-  }
-
-  if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
-    GenerateIndirectRuntimeCall<__uint128_t, void*, uint64_t, uint64_t>(ARMEmitter::Reg::r3);
-  } else {
-    blr(ARMEmitter::Reg::r3);
-  }
-
-  if (!TMP_ABIARGS) {
-    mov(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::r0);
-    mov(ARMEmitter::Size::i64Bit, TMP2, ARMEmitter::Reg::r1);
-  }
-
-  FillStaticRegs();
-
-  PopDynamicRegs();
-
-  // Results are in x0, x1
-  // Results want to be 4xi32 scalars
-  mov(ARMEmitter::Size::i32Bit, GetReg(Op->OutEAX), TMP1);
-  mov(ARMEmitter::Size::i32Bit, GetReg(Op->OutECX), TMP2);
-  ubfx(ARMEmitter::Size::i64Bit, GetReg(Op->OutEBX), TMP1, 32, 32);
-  ubfx(ARMEmitter::Size::i64Bit, GetReg(Op->OutEDX), TMP2, 32, 32);
+  LoadConstant(ARMEmitter::Size::i32Bit, TMP1, Op->InstSize);
+  // Jump to the syscall dispatch handler. We won't return after this.
+  ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.ThreadDispatchCPUIDHandler));
+  br(TMP2);
 }
 
 DEF_OP(XGetBV) {

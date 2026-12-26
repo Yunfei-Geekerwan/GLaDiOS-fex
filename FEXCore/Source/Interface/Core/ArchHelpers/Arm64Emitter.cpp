@@ -23,6 +23,21 @@
 #include <tuple>
 #include <utility>
 
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+// Set by ARM64EC/Module.cpp before the dispatcher is emitted. See IosEcReturnWithRet in Arm64Emitter.h.
+extern "C" uint32_t IosEcReturnWithRet = 0;
+#endif
+
+#ifdef FEX_IOS_HOST
+// Published by wine's ntdll (data export `ios_teb_tsd_offset`), imported in
+// ARM64EC/Module.cpp at process init. See IosTebTsdOffset in Arm64Emitter.h.
+extern "C" uint32_t IosTebTsdOffset = 0;
+#endif
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+// Set by ARM64EC/Module.cpp before the dispatcher is emitted. See CallRetStackUsed in Arm64Emitter.h.
+extern "C" uint32_t IosCallRetStackElided = 0;
+#endif
+
 namespace FEXCore::CPU {
 
 // LLVM's preserve_all doc, this is used throughout this file and reproduced
@@ -73,6 +88,23 @@ namespace x64 {
     ARMEmitter::Reg::r8, ARMEmitter::Reg::r16, ARMEmitter::Reg::r17,
   };
 
+#ifdef FEX_IOS_HOST
+  // On Apple platforms, x18 is reserved for platform TLS. Do not use it.
+  constexpr std::array<ARMEmitter::Register, 6> RA = {
+    // All these callee saved
+    ARMEmitter::Reg::r20, ARMEmitter::Reg::r21, ARMEmitter::Reg::r22, ARMEmitter::Reg::r23,
+    ARMEmitter::Reg::r24, ARMEmitter::Reg::r30,
+  };
+
+  constexpr unsigned RAPairs = 3;
+
+  // Dynamic GPRs
+  constexpr std::array<ARMEmitter::Register, 1> PreserveAll_Dynamic = {
+    ARMEmitter::Reg::r30,
+  };
+
+  constexpr std::array<ARMEmitter::Register, 1> NotPreserved_Dynamic = PreserveAll_Dynamic;
+#else
   constexpr std::array<ARMEmitter::Register, 7> RA = {
     // All these callee saved
     ARMEmitter::Reg::r20, ARMEmitter::Reg::r21, ARMEmitter::Reg::r22, ARMEmitter::Reg::r23,
@@ -88,6 +120,7 @@ namespace x64 {
   };
 
   constexpr std::array<ARMEmitter::Register, 2> NotPreserved_Dynamic = PreserveAll_Dynamic;
+#endif
 
   // All are caller saved
   constexpr std::array<ARMEmitter::VRegister, 16> SRAFPR = {
@@ -274,6 +307,22 @@ namespace x32 {
 
   constexpr unsigned RAPairs = 10;
 
+#ifdef FEX_GUEST_WINDOW
+  // RA without the two guest-window registers. Selected instead of RA only when a non-zero
+  // GUEST32BASE is configured, so identity-mapped 32-bit guests keep the full pool.
+  //
+  // Derived from RA by dropping its last two entries so the two lists cannot drift; the
+  // static_asserts fail the build if that tail stops being exactly the guest-window pair.
+  constexpr auto RA_GuestBase = []<size_t... I>(std::index_sequence<I...>) {
+    return std::array<ARMEmitter::Register, sizeof...(I)> {RA[I]...};
+  }(std::make_index_sequence<RA.size() - 2> {});
+
+  static_assert(RA[RA.size() - 2] == REG_GUEST_ADDR_TMP.R() && RA[RA.size() - 1] == REG_GUEST_BASE.R(),
+                "x32::RA's last two entries must be the guest-window registers");
+  static_assert(RA.size() == RA_GuestBase.size() + 2, "RA_GuestBase must drop exactly two registers");
+  static_assert(RAPairs <= RA_GuestBase.size(), "Reserving the guest-window registers ate into the pair-allocatable prefix");
+#endif
+
   // All are caller saved
   constexpr std::array<ARMEmitter::VRegister, 8> SRAFPR = {
     ARMEmitter::VReg::v16, ARMEmitter::VReg::v17, ARMEmitter::VReg::v18, ARMEmitter::VReg::v19,
@@ -384,6 +433,11 @@ Arm64Emitter::Arm64Emitter(FEXCore::Context::ContextImpl* ctx, void* EmissionPtr
   }
 #endif
 
+#ifdef FEX_GUEST_WINDOW
+  // Resolved once by ContextImpl's constructor, and 0 in 64-bit mode.
+  GuestBase = EmitterCTX->Config.GuestBase;
+#endif
+
   // Number of register available is dependent on what operating mode the proccess is in.
   if (EmitterCTX->Config.Is64BitMode()) {
     StaticRegisters = x64::SRA;
@@ -396,13 +450,32 @@ Arm64Emitter::Arm64Emitter(FEXCore::Context::ContextImpl* ctx, void* EmissionPtr
     PairRegisters = x32::RAPairs;
 
     StaticRegisters = x32::SRA;
+#ifdef FEX_GUEST_WINDOW
+    // Reserve REG_GUEST_BASE and REG_GUEST_ADDR_TMP only when a guest window is configured.
+    GeneralRegisters = GuestBase ? std::span<const ARMEmitter::Register> {x32::RA_GuestBase} : std::span<const ARMEmitter::Register> {x32::RA};
+#else
     GeneralRegisters = x32::RA;
+#endif
     GeneralRegistersNotPreserved = x32::NotPreserved_Dynamic;
 
     StaticFPRegisters = x32::SRAFPR;
     GeneralFPRegisters = x32::RAFPR;
   }
 }
+
+#ifdef FEX_GUEST_WINDOW
+// Materialise REG_GUEST_BASE. Called from FillStaticRegs, which every JIT entry and re-entry path
+// goes through, including the ones that resume from a CONTEXT that may predate the register being
+// set up. x19 is callee-saved, so this is redundant after an ordinary host call; a 4GiB-aligned
+// window encodes as a single movz.
+void Arm64Emitter::LoadGuestBaseReg() {
+  if (!GuestBase) {
+    return;
+  }
+
+  LoadConstant(ARMEmitter::Size::i64Bit, REG_GUEST_BASE.R(), GuestBase);
+}
+#endif
 
 FEXCore::X86State::X86Reg Arm64Emitter::GetX86RegRelationToARMReg(ARMEmitter::Register Reg) {
   for (size_t i = 0; i < StaticRegisters.size(); ++i) {
@@ -665,11 +738,11 @@ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Regi
     // We don't bother spilling these in SpillStaticRegs,
     // since all that matters is we restore them on a fill.
     // It's not a concern if they get trounced by something else.
-    if (EmitterCTX->HostFeatures.SupportsSVE256) {
+    if (EmitterCTX->HostFeatures.SupportsSVE256()) {
       ptrue(ARMEmitter::SubRegSize::i8Bit, PRED_TMP_32B, ARMEmitter::PredicatePattern::SVE_VL32);
     }
 
-    if (EmitterCTX->HostFeatures.SupportsSVE128) {
+    if (EmitterCTX->HostFeatures.SupportsSVE128()) {
       ptrue(ARMEmitter::SubRegSize::i8Bit, PRED_TMP_16B, ARMEmitter::PredicatePattern::SVE_VL16);
     }
 
@@ -714,7 +787,9 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
   unsigned PFAFSpillMask = Options.GPRSpillMask & PFAFMask;
   Options.GPRSpillMask &= ~PFAFSpillMask;
 
-  str(REG_CALLRET_SP, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+  if (CallRetStackUsed()) {
+    str(REG_CALLRET_SP, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+  }
 
   for (size_t i = 0; i < StaticRegisters.size(); i += 2) {
     auto Reg1 = StaticRegisters[i];
@@ -739,7 +814,7 @@ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOp
   }
 
   if (Options.FPRs) {
-    if (EmitterCTX->HostFeatures.SupportsAVX && EmitterCTX->HostFeatures.SupportsSVE256) {
+    if (EmitterCTX->HostFeatures.SupportsAVX() && EmitterCTX->HostFeatures.SupportsSVE256()) {
       for (size_t i = 0; i < StaticFPRegisters.size(); i++) {
         const auto Reg = StaticFPRegisters[i];
 
@@ -807,11 +882,26 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
 
 #ifdef ARCHITECTURE_arm64ec
   // Load STATE in from the CPU area as x28 is not callee saved in the ARM64EC ABI.
+#ifdef FEX_IOS_HOST
+  // iOS clobbers x18 — read TEB from TPIDRRO_EL0+TSD slot 275 instead.
+  mrs(TmpReg.X(), ARMEmitter::SystemRegister::TPIDRRO_EL0);
+  and_(ARMEmitter::Size::i64Bit, TmpReg.X(), TmpReg.X(), ~7ULL);
+  ldr(TmpReg.X(), TmpReg.X(), IosTebTsdOffset);
+  ldr(TmpReg.X(), TmpReg.X(), TEB_CPU_AREA_OFFSET);
+#else
   ldr(TmpReg.X(), ARMEmitter::Reg::r18, TEB_CPU_AREA_OFFSET);
+#endif
   ldr(STATE, TmpReg, CPU_AREA_EMULATOR_DATA_OFFSET);
 #endif
 
-  ldr(REG_CALLRET_SP, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+  if (CallRetStackUsed()) {
+    ldr(REG_CALLRET_SP, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+  }
+
+#ifdef FEX_GUEST_WINDOW
+  // No-op unless a guest window is configured.
+  LoadGuestBaseReg();
+#endif
 
   if (Options.NZCV) {
     // Regardless of what GPRs/FPRs we're filling, we need to fill NZCV since it
@@ -826,7 +916,7 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
   FillSpecialRegs(TmpReg, TmpReg2, {.SetFIZ = true, .SetPredRegs = Options.FPRs});
 
   if (Options.FPRs) {
-    if (EmitterCTX->HostFeatures.SupportsAVX && EmitterCTX->HostFeatures.SupportsSVE256) {
+    if (EmitterCTX->HostFeatures.SupportsAVX() && EmitterCTX->HostFeatures.SupportsSVE256()) {
       for (size_t i = 0; i < StaticFPRegisters.size(); i++) {
         const auto Reg = StaticFPRegisters[i];
         if (((1U << Reg.Idx()) & Options.FPRFillMask) != 0) {
@@ -990,7 +1080,7 @@ void Arm64Emitter::PopGeneralRegisters(std::span<const ARMEmitter::Register> Reg
 }
 
 size_t Arm64Emitter::PushDynamicRegs(ARMEmitter::Register TmpReg) {
-  const auto CanUseSVE256 = EmitterCTX->HostFeatures.SupportsSVE256;
+  const auto CanUseSVE256 = EmitterCTX->HostFeatures.SupportsSVE256();
   const auto GPRSize = GeneralRegistersNotPreserved.size() * Core::CPUState::GPR_REG_SIZE;
   const auto FPRRegSize = CanUseSVE256 ? 32 : 16;
   const auto FPRSize = GeneralFPRegisters.size() * FPRRegSize;
@@ -1013,7 +1103,7 @@ size_t Arm64Emitter::PushDynamicRegs(ARMEmitter::Register TmpReg) {
 }
 
 void Arm64Emitter::PopDynamicRegs() {
-  const auto CanUseSVE256 = EmitterCTX->HostFeatures.SupportsSVE256;
+  const auto CanUseSVE256 = EmitterCTX->HostFeatures.SupportsSVE256();
 
   // Pop vectors first
   PopVectorRegisters(CanUseSVE256, GeneralFPRegisters);
@@ -1023,7 +1113,7 @@ void Arm64Emitter::PopDynamicRegs() {
 }
 
 size_t Arm64Emitter::SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, bool FPRs) {
-  const auto CanUseSVE256 = EmitterCTX->HostFeatures.SupportsSVE256;
+  const auto CanUseSVE256 = EmitterCTX->HostFeatures.SupportsSVE256();
   const auto FPRRegSize = CanUseSVE256 ? 32 : 16;
 
   std::span<const ARMEmitter::Register> DynamicGPRs {};
@@ -1078,7 +1168,7 @@ size_t Arm64Emitter::SpillForPreserveAllABICall(ARMEmitter::Register TmpReg, boo
 }
 
 void Arm64Emitter::FillForPreserveAllABICall(bool FPRs) {
-  const auto CanUseSVE256 = EmitterCTX->HostFeatures.SupportsSVE256;
+  const auto CanUseSVE256 = EmitterCTX->HostFeatures.SupportsSVE256();
 
   std::span<const ARMEmitter::Register> DynamicGPRs {};
   std::span<const ARMEmitter::VRegister> DynamicFPRs {};
@@ -1127,6 +1217,11 @@ void Arm64Emitter::Align16B() {
   for (uint64_t i = (-CurrentOffset & 0xF); i != 0; i -= 4) {
     nop();
   }
+}
+
+ARMEmitter::Register Arm64Emitter::GetX86GPRMapping(FEXCore::X86State::X86Reg Reg) {
+  LOGMAN_THROW_A_FMT(Reg <= FEXCore::X86State::X86Reg::REG_R15, "Incorrect register");
+  return StaticRegisters[Reg];
 }
 
 } // namespace FEXCore::CPU

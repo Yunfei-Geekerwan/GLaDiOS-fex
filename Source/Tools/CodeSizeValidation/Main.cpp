@@ -12,7 +12,11 @@
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SignalScopeGuards.h>
 
+#include <charconv>
 #include <sys/stat.h>
+
+#include <cstdlib>
+#include <cstring>
 
 namespace CodeSize {
 class CodeSizeValidation final {
@@ -27,6 +31,23 @@ public:
       FEXCore::Allocator::VirtualFree(CodeStart, MAX_CODE_SIZE);
       CodeStart = nullptr;
       return;
+    }
+
+    // Guest-window support for this harness. With FEX_GUEST32BASE set, FEXCore
+    // fetches guest code from `GuestBase + RIP` (Core.cpp), so the test page has to be readable
+    // there too. Mirror it into the window so the 32-bit guest-base codegen can be diffed against
+    // base 0 on any host. Nothing is executed, so the window needs no other property. This tool is
+    // never part of a shipped build (BUILD_TESTING is off for the iOS and PE builds).
+    if (const char* BaseEnv = getenv("FEX_GUEST32BASE"); BaseEnv && *BaseEnv) {
+      const uint64_t Base = strtoull(BaseEnv, nullptr, 0);
+      if (Base) {
+        WindowStart = FEXCore::Allocator::mmap(reinterpret_cast<void*>(Base + Code_start_page), MAX_CODE_SIZE, PROT_READ | PROT_WRITE,
+                                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (reinterpret_cast<uint64_t>(WindowStart) != (Base + Code_start_page)) {
+          LogMan::Msg::AFmt("Couldn't allocate guest window test region at 0x{:x}!", Base + Code_start_page);
+          WindowStart = nullptr;
+        }
+      }
     }
   }
 
@@ -60,6 +81,10 @@ public:
 
     ClearStats();
     memcpy(CodeStart, Data, SizeBytes);
+    // Keep the guest-window mirror in sync, see the constructor.
+    if (WindowStart) {
+      memcpy(WindowStart, Data, SizeBytes);
+    }
 
     if (MaxInst == -1) {
       // Compile the NOP.
@@ -87,6 +112,9 @@ private:
   ssize_t HeaderSize {-1};
 
   void* CodeStart {};
+  // Mirror of the test page at `FEX_GUEST32BASE + Code_start_page`, null when no
+  // guest window is configured.
+  void* WindowStart {};
   constexpr static size_t MAX_CODE_SIZE = 512 * 1024 * 1024;
 
   bool SetupInfoDisabled {};
@@ -556,6 +584,9 @@ int main(int argc, char** argv, char** const envp) {
     FEATURE_MOPS = (1U << 17),
     FEATURE_I8MM = (1U << 18),
     FEATURE_DOTPROD = (1U << 19),
+    FEATURE_BF16 = (1U << 20),
+    FEATURE_TPIDRRO = (1U << 21),
+    FEATURE_SVE2_1 = (1U << 22),
   };
 
   uint64_t SVEWidth = 0;
@@ -614,6 +645,15 @@ int main(int argc, char** argv, char** const envp) {
   }
   if (TestHeaderData->EnabledHostFeatures & FEATURE_DOTPROD) {
     HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEDOTPROD);
+  }
+  if (TestHeaderData->EnabledHostFeatures & FEATURE_BF16) {
+    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLEBF16);
+  }
+  if (TestHeaderData->EnabledHostFeatures & FEATURE_TPIDRRO) {
+    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLETPIDRRO);
+  }
+  if (TestHeaderData->EnabledHostFeatures & FEATURE_SVE2_1) {
+    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::ENABLESVE2P1);
   }
 
   if (TestHeaderData->EnabledHostFeatures & FEATURE_TSO) {
@@ -679,6 +719,15 @@ int main(int argc, char** argv, char** const envp) {
   if (TestHeaderData->DisabledHostFeatures & FEATURE_DOTPROD) {
     HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEDOTPROD);
   }
+  if (TestHeaderData->DisabledHostFeatures & FEATURE_BF16) {
+    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLEBF16);
+  }
+  if (TestHeaderData->DisabledHostFeatures & FEATURE_TPIDRRO) {
+    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLETPIDRRO);
+  }
+  if (TestHeaderData->DisabledHostFeatures & FEATURE_SVE2_1) {
+    HostFeatureControl |= static_cast<uint64_t>(FEXCore::Config::HostFeatures::DISABLESVE2P1);
+  }
 
   if (TestHeaderData->DisabledHostFeatures & FEATURE_TSO) {
     FEXCore::Config::Set(FEXCore::Config::ConfigOption::CONFIG_TSOENABLED, "0");
@@ -695,7 +744,7 @@ int main(int argc, char** argv, char** const envp) {
   // Create FEXCore context.
   fextl::unique_ptr<FEXCore::Context::Context> CTX;
   {
-    auto HostFeatures = FEX::FetchHostFeatures();
+    auto HostFeatures = FEX::FetchHostFeatures(TestHeaderData->Bitness == 64);
     HostFeatures.IsInstCountCI = true;
     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
   }

@@ -9,9 +9,11 @@
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/Telemetry.h>
 #include <FEXCore/Utils/ArchHelpers/Arm64.h>
+#include <FEXCore/Utils/DualMap.h>
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 
 namespace FEXCore::ArchHelpers::Arm64 {
 constexpr uint32_t CASPAL_MASK = 0xBF'E0'FC'00;
@@ -335,6 +337,104 @@ static __uint128_t DoLoad128(uint64_t Addr) {
   return Result;
 }
 
+#ifdef FEX_IOS_HOST
+/* iOS-Madeira ml275: route an emulated ATOMIC to the JIT pool's WRITABLE alias.
+ *
+ * Guest PE images are COPIED into the JIT pool so they can execute, and the copy
+ * includes their .data. The pool's execute alias is mapped READ|EXECUTE with no write
+ * bit, so a guest that atomically updates one of its own globals lands a STORE on a
+ * non-writable page. Plain stores already survive this -- the Mach STR/STLR emulator
+ * redirects RX-alias stores to the RW alias -- but the atomic helpers were never taught
+ * the same trick, so they re-issue the CAS at the RX address and fault again inside
+ * themselves. Measured in ml275 (webhelper thread, 60 consecutive faults, sole blocker
+ * of that run):
+ *   [atomic-mem] addr=0x15261beb0 JIT-POOL-RX (dual-mapped) pooloff=0x3621beb0
+ *                region=0x152618000+0x4000 prot=5 max=7 share_mode=5 user_tag=0
+ *   BUS: unhandled store insn=0x4866fe6a (CASPAL) x57, plus CAS 32/64 at the same addr
+ * prot=5 is READ|EXECUTE -- no WRITE bit. The 0x80000002
+ * (STATUS_DATATYPE_MISALIGNMENT) label was a red herring; the address is 16-byte
+ * aligned. An exclusive store to a non-writable aliased page reports as SIGBUS.
+ *
+ * SELF-VALIDATING BY CONSTRUCTION: redirect only when the target is genuinely
+ * non-writable AND target+WriteOffset genuinely IS writable. If either check fails the
+ * address is returned untouched, so behaviour outside this exact situation cannot
+ * change. Both aliases map the same physical memory, and ARM64 exclusive monitors track
+ * physical addresses, so the atomic stays correct through either view. Cost is one
+ * VirtualQuery on an already-faulted slow path, never on the fast path. */
+/* ml656: ANONYMOUS JIT ALIASES ARE THE OTHER HALF OF THIS.
+ *
+ * The pool-bounds test below only knows the FIXED 896MB JIT pool. Anonymous
+ * RX/RW aliases — Mono's, and Unity 2018's job-system arenas — live outside it,
+ * so this returned the address untouched and the atomic was re-issued against
+ * the non-writable RX view, faulting inside the recovery helper forever.
+ *
+ * Book of the Dead died exactly this way: a genuinely unaligned
+ * `SWPAL x25,x25,[x6]` at ...0056 is correctly REFUSED by the Mach emulator (it
+ * cannot be faked non-atomically), FEX's unaligned-atomic recovery takes over
+ * and implements it with aligned CASPAL over the surrounding region, and those
+ * CASPALs then hit the RX view — 1,999 identical redeliveries until the guard
+ * killed the process.
+ *
+ * The table to consult already exists: every anonymous alias is published into
+ * the generation-safe table added for the Mono bridge, so this is alias
+ * COVERAGE, not new atomic machinery. Size is passed so the resolver can reject
+ * an access that would straddle the end of an alias. */
+extern "C" uint64_t IosMonoResolveRW(uint64_t GuestAddr, uint64_t Size);
+
+static uint64_t IosAtomicWritableAlias(uint64_t Addr, uint64_t Size = 16) {
+  const int64_t WriteOffset = FEXCore::DualMap::WriteOffset;
+  if (!WriteOffset || !Addr) {
+    return Addr;
+  }
+
+  /* ml276 CORRECTION: the first version used VirtualQuery to decide whether Addr was
+   * writable. That CANNOT work here -- VirtualQuery reports WINE's view, and Wine has no
+   * view of the JIT pool at all (pool addresses come back MEM_RESERVE/PAGE_NOACCESS with
+   * AllocationBase=0). So the `State != MEM_COMMIT` guard bailed on the very first check
+   * every single time: [atomic-alias] logged 0 and the fault counts were byte-identical
+   * to the previous run (60/60/10). Same trap that made [guest-rip] report
+   * "NOT COMMITTED" for pool addresses.
+   *
+   * Use the pool bounds instead, from the SAME env vars ProcessInit uses to compute
+   * WriteOffset (WINE_IOS_JIT_RX / WINE_IOS_JIT_SIZE, published by ContentView.swift and
+   * forwarded because they are WINE-prefixed). Read once. */
+  static uint64_t RxBase = 0;
+  static uint64_t RxSize = 0;
+  static bool Probed = false;
+  if (!Probed) {
+    Probed = true;
+    const char* RxEnv = getenv("WINE_IOS_JIT_RX");
+    const char* SzEnv = getenv("WINE_IOS_JIT_SIZE");
+    RxBase = RxEnv ? strtoull(RxEnv, nullptr, 16) : 0;
+    RxSize = SzEnv ? strtoull(SzEnv, nullptr, 16) : 0;
+  }
+  /* ml656: not the fixed pool -> try the anonymous alias table before giving up. */
+  if (!RxBase || !RxSize || Addr < RxBase || Addr >= RxBase + RxSize) {
+    const uint64_t Rw = IosMonoResolveRW(Addr, Size ? Size : 16);
+    if (Rw) {
+      static unsigned n;
+      if (n < 16) {
+        LogMan::Msg::EFmt("[atomic-anon] ml656 #{} anon RX->RW {:#x} -> {:#x} size={} align={}", ++n, Addr, Rw,
+                          Size, (Addr & (Size ? Size - 1 : 15)) == 0 ? "ok" : "UNALIGNED");
+      }
+      return Rw;
+    }
+    return Addr; // neither the pool nor a live anonymous alias -- leave it alone
+  }
+
+  /* Inside the pool's RX alias. The RW alias maps the same physical memory, and ARM64
+   * exclusive monitors track physical addresses, so performing the atomic through the
+   * writable view is equivalent and is the only view that can accept a store. */
+  const uint64_t Alias = static_cast<uint64_t>(static_cast<int64_t>(Addr) + WriteOffset);
+  static int reported = 0;
+  if (reported++ < 8) {
+    LogMan::Msg::EFmt("[atomic-alias] atomic on pool RX {:#x} (pooloff {:#x}) -> RW alias {:#x}", Addr,
+                      Addr - RxBase, Alias);
+  }
+  return Alias;
+}
+#endif
+
 static bool RunCASPAL(uint64_t* GPRs, uint32_t Size, uint32_t DesiredReg1, uint32_t DesiredReg2, uint32_t ExpectedReg1,
                       uint32_t ExpectedReg2, uint32_t AddressReg, uint32_t* StrictSplitLockMutex) {
 
@@ -342,6 +442,9 @@ static bool RunCASPAL(uint64_t* GPRs, uint32_t Size, uint32_t DesiredReg1, uint3
   if (Size == 0) {
     // 32bit
     uint64_t Addr = GPRs[AddressReg];
+#ifdef FEX_IOS_HOST
+    Addr = IosAtomicWritableAlias(Addr, Size);
+#endif
 
     // Lower register must be even, so only upper register can be 31.
     uint32_t DesiredLower = GPRs[DesiredReg1];
@@ -517,8 +620,107 @@ static bool RunCASPAL(uint64_t* GPRs, uint32_t Size, uint32_t DesiredReg1, uint3
         }
       }
     }
+  } else if (Size == 1) {
+    // 64-bit pairs -- a true 128-bit CAS, which is what x86 LOCK CMPXCHG16B lowers to.
+    //
+    // iOS-Madeira ml258: this branch did not exist, so every CASPAL with sz=1 fell
+    // through to `return false`, which callers escalate to "Unhandled JIT SIGBUS
+    // CASPAL" and a fatal STATUS_DATATYPE_MISALIGNMENT. That is what ends the Steam
+    // run: CASPAL x6,x7, x4,x5, [x11] (Instruction 0x4866fd64), reported aligned
+    // (misalign=0, crosses16B=no) -- so nothing exotic, simply unimplemented.
+    uint64_t Addr = GPRs[AddressReg];
+#ifdef FEX_IOS_HOST
+    Addr = IosAtomicWritableAlias(Addr, Size);
+#endif
+
+    // Lower register must be even, so only the upper register can be 31.
+    uint64_t DesiredLower = GPRs[DesiredReg1];
+    uint64_t DesiredUpper = DesiredReg2 == 31 ? 0 : GPRs[DesiredReg2];
+
+    uint64_t ExpectedLower = GPRs[ExpectedReg1];
+    uint64_t ExpectedUpper = ExpectedReg2 == 31 ? 0 : GPRs[ExpectedReg2];
+
+    if (Addr & 0b1111) {
+      // CASP with 64-bit operands architecturally requires a 16-byte aligned address,
+      // and the LOCK CMPXCHG16B it comes from #GPs on hardware when unaligned -- so a
+      // correct guest cannot produce this. Emulating it would be inventing semantics
+      // x86 does not have, so keep the existing behaviour and let the caller report it.
+      return false;
+    }
+
+    // A 16-byte aligned 16-byte access can never cross a 64-byte cacheline
+    // (16 divides 64), so the split-lock handling the Size==0 path needs
+    // cannot apply here.
+    auto Atomic128 = std::atomic_ref<__uint128_t>(*reinterpret_cast<__uint128_t*>(Addr));
+
+    __uint128_t Desired = (static_cast<__uint128_t>(DesiredUpper) << 64) | DesiredLower;
+    __uint128_t Expected = (static_cast<__uint128_t>(ExpectedUpper) << 64) | ExpectedLower;
+
+    __uint128_t Tmp = Expected;
+    if (Atomic128.compare_exchange_strong(Tmp, Desired)) {
+      // Succeeded. CAS writes the loaded value back to the Rs pair, and on success
+      // that value equals Expected, so the registers already hold it.
+      return true;
+    }
+
+    // Failed: compare_exchange_strong left the observed value in Tmp, and CAS returns
+    // it in the Rs pair so the guest can retry its loop.
+    GPRs[ExpectedReg1] = static_cast<uint64_t>(Tmp);
+    if (ExpectedReg2 != 31) {
+      GPRs[ExpectedReg2] = static_cast<uint64_t>(Tmp >> 64);
+    }
+    return true;
   }
   return false;
+}
+
+/* iOS-Madeira ml220 PROBE. RunCASPAL implements ONLY Size==0 (32-bit pairs); Size==1
+ * (64-bit pairs, i.e. a 128-bit CAS from x86 LOCK CMPXCHG16B) falls straight through to
+ * `return false`, which callers report as "Unhandled JIT SIGBUS CASPAL" and escalate to a
+ * fatal STATUS_DATATYPE_MISALIGNMENT. Steam/CEF hits this
+ *   Unhandled JIT SIGBUS CASPAL: PC: 0x120e53c00 Instruction: 0x4866fd64
+ *     = CASPAL x6,x7, x4,x5, [x11]   (sz=1)
+ *
+ * Implementing a 128-bit unaligned CAS is real work, so establish WHY the address is
+ * unaligned first: a correct x86 program cannot issue an unaligned LOCK CMPXCHG16B (it
+ * #GPs on hardware), so either the guest really does it -- and we must emulate -- or the
+ * address we computed is wrong, which is a different bug entirely and would make the
+ * emulation pointless. Print the address and its misalignment so the next run decides. */
+static void IosLogUnimplementedCASPAL(uint32_t Size, uint64_t* GPRs, uint32_t AddressReg) {
+  static int reports;
+
+  /* ml258: Size==1 is IMPLEMENTED now (see RunCASPAL). The only case still handed
+   * back to the caller is a misaligned CASP, which a correct guest cannot emit, so
+   * report exactly that and stay quiet otherwise. */
+  if (Size == 0 || (GPRs[AddressReg] & 15) == 0 || reports >= 8) {
+    return;
+  }
+  reports++;
+
+  /* ml223: the address came back 16-byte ALIGNED (misalign=0), so this is not the
+   * unaligned-CAS case the Size==0 path exists for -- implementing a 128-bit unaligned
+   * CAS would not have fixed it. An aligned LSE atomic that still faults points at the
+   * MEMORY rather than the instruction, and the address sits inside the JIT pool's range,
+   * which we DUAL-MAP (RW alias + RX alias). Aliased mappings are exactly where atomics
+   * can fault despite correct alignment. Report what the region actually is, so "guest
+   * data in a dual-mapped pool page" is distinguishable from ordinary private memory. */
+#ifdef FEX_IOS_HOST
+  MEMORY_BASIC_INFORMATION mbi {};
+  const char* type = "?";
+  if (VirtualQuery(reinterpret_cast<LPCVOID>(GPRs[AddressReg]), &mbi, sizeof(mbi))) {
+    type = mbi.Type == MEM_IMAGE ? "MEM_IMAGE" : mbi.Type == MEM_MAPPED ? "MEM_MAPPED" : "MEM_PRIVATE";
+  }
+  LogMan::Msg::EFmt("[caspal128] MISALIGNED-UNSUPPORTED Size={} addrReg=x{} addr={:#x} misalign={} "
+                    "crosses16B={} | region base={} size={:#x} prot={:#x} type={} state={:#x}",
+                    Size, AddressReg, GPRs[AddressReg], GPRs[AddressReg] & 15,
+                    (GPRs[AddressReg] & 15) ? "yes" : "no", mbi.BaseAddress, mbi.RegionSize,
+                    mbi.Protect, type, mbi.State);
+#else
+  // VirtualQuery exists only in the FEX_IOS_HOST (Windows module) builds; the native
+  // iOS FEXCore build (build/fex-ios) reports without the region.
+  LogMan::Msg::EFmt("[caspal128] MISALIGNED-UNSUPPORTED Size={} addrReg=x{} addr={:#x} misalign={}",
+                    Size, AddressReg, GPRs[AddressReg], GPRs[AddressReg] & 15);
+#endif
 }
 
 static bool HandleCASPAL(uint32_t Instr, uint64_t* GPRs, uint32_t* StrictSplitLockMutex) {
@@ -530,6 +732,7 @@ static bool HandleCASPAL(uint32_t Instr, uint64_t* GPRs, uint32_t* StrictSplitLo
   uint32_t ExpectedReg2 = ExpectedReg1 + 1;
   uint32_t AddressReg = (Instr >> 5) & 0b11111;
 
+  IosLogUnimplementedCASPAL(Size, GPRs, AddressReg);
   return RunCASPAL(GPRs, Size, DesiredReg1, DesiredReg2, ExpectedReg1, ExpectedReg2, AddressReg, StrictSplitLockMutex);
 }
 
@@ -1355,7 +1558,11 @@ static std::optional<uint64_t> DoCAS(uint32_t Size, uint64_t Desired, uint64_t E
 static bool RunCASAL(uint64_t* GPRs, uint32_t Size, uint32_t DesiredReg, uint32_t ExpectedReg, uint32_t AddressReg, uint32_t* StrictSplitLockMutex) {
   uint64_t Desired = DesiredReg == 31 ? 0 : GPRs[DesiredReg];
   uint64_t Expected = ExpectedReg == 31 ? 0 : GPRs[ExpectedReg];
+#ifdef FEX_IOS_HOST
+  std::optional<uint64_t> Res = DoCAS(Size, Desired, Expected, IosAtomicWritableAlias(GPRs[AddressReg], Size), StrictSplitLockMutex);
+#else
   std::optional<uint64_t> Res = DoCAS(Size, Desired, Expected, GPRs[AddressReg], StrictSplitLockMutex);
+#endif
   if (!Res.has_value()) {
     return false;
   }
@@ -1384,6 +1591,9 @@ static bool HandleAtomicMemOp(uint32_t Instr, uint64_t* GPRs, uint32_t* StrictSp
   uint32_t AddressReg = (Instr >> 5) & 0b11111;
 
   uint64_t Addr = GPRs[AddressReg];
+#ifdef FEX_IOS_HOST
+  Addr = IosAtomicWritableAlias(Addr, Size);   /* ml275/ml656: see IosAtomicWritableAlias */
+#endif
 
   uint8_t Op = (Instr >> 12) & 0xF;
 
@@ -1575,6 +1785,9 @@ static bool HandleAtomicStore(uint32_t Instr, uint64_t* GPRs, int64_t Offset, ui
   uint32_t AddressReg = (Instr >> 5) & 0b11111;
 
   uint64_t Addr = GPRs[AddressReg] + Offset;
+#ifdef FEX_IOS_HOST
+  Addr = IosAtomicWritableAlias(Addr, Size);   /* ml275/ml656 */
+#endif
 
   constexpr bool DoRetry = false;
   uint64_t Data = DataReg == 31 ? 0 : GPRs[DataReg];
@@ -1716,6 +1929,11 @@ static uint64_t HandleAtomicLoadstoreExclusive(uintptr_t ProgramCounter, uint64_
   uint32_t ResultReg = GetRdReg(Instr);
   uint32_t AddressReg = GetRnReg(Instr);
   uint64_t Addr = GPRs[AddressReg];
+#ifdef FEX_IOS_HOST
+  /* ml656: exclusives encode their width in bits 31:30 exactly as the atomic-store
+   * path does; derive it rather than defaulting, so the alias bounds check is real. */
+  Addr = IosAtomicWritableAlias(Addr, (uint64_t)1 << (Instr >> 30));
+#endif
 
   size_t NumInstructionsToSkip = 0;
 
@@ -2103,7 +2321,76 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
   // Lock code mutex during any SIGBUS handling that potentially changes code.
   // Due to code buffer sharing between threads, code must be carefully backpatched from last to first.
   // Multiple threads can be attempting to handle the SIGBUS or even be executing the code being backpatched.
-  FEXCore::Utils::SpinWaitLock::UniqueSpinMutex lk(&InlineTail->SpinLockFutex);
+  // iOS-Madeira ml472 (#80): the lock word carries no owner and lives in the
+  // code buffer; the holder's backpatch stores fault through the Mach RX-alias
+  // emulator, so a holder that dies or is unwound there orphans the lock and
+  // every later unaligned-atomic thread WFE-spun here forever (ml470/ml471
+  // post-BrowserReady livelocks). Bounded acquire that stamps the holder's
+  // thread identity into the word (waiters only ever test zero/nonzero); on
+  // timeout, emulate this one access with the same helpers the !IsJIT path
+  // uses and leave the code unpatched.
+#if defined(FEX_IOS_HOST) && !defined(ARCHITECTURE_arm64ec)
+  /* The backpatch lock lives in the code buffer, which is execute-only on iOS: JITCodeTail is
+   * emitted after each block, so &SpinLockFutex is in the dual-mapped pool's RX view. The
+   * LDAXR/STLXR acquire below would take a permission fault on the store, inside this handler.
+   * Take the WHOLE lock through the writable alias (both views map the same physical page, so the
+   * exclusive pair is a genuine atomic, and every participant uses this one address). Scoped to
+   * the WOW64 module; the ARM64EC module is unchanged. */
+  uint32_t* BPFutex = FEXCore::DualMap::WriteAddr(&InlineTail->SpinLockFutex);
+#else
+  uint32_t* BPFutex = &InlineTail->SpinLockFutex;
+#endif
+  const uint32_t BPStamp = 0x80000000u | (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(Thread) >> 4) & 0x7FFFFFFFu);
+  bool BPLocked = false;
+  for (int Attempt = 0; Attempt < 8; ++Attempt) {
+    uint32_t Expected = 0;
+    if (std::atomic_ref<uint32_t>(*BPFutex).compare_exchange_strong(Expected, BPStamp)) {
+      BPLocked = true;
+      break;
+    }
+    // 8 x 25ms = ~200ms worst case before giving up on the lock.
+    FEXCore::Utils::SpinWaitLock::Wait(BPFutex, static_cast<uint32_t>(0), std::chrono::milliseconds(25));
+  }
+  if (!BPLocked) {
+    static std::atomic<uint32_t> BPTimeoutLogs {};
+    if (BPTimeoutLogs.fetch_add(1) < 16) {
+      LogMan::Msg::EFmt("[bp-lock] acquire TIMEOUT lock=0x{:x} val=0x{:x} me=0x{:x} pc=0x{:x} instr=0x{:08x} rev=ml472",
+                        reinterpret_cast<uintptr_t>(BPFutex), std::atomic_ref<uint32_t>(*BPFutex).load(), BPStamp, ProgramCounter,
+                        Instr);
+    }
+    if ((Instr & LDAXR_MASK) == LDAR_INST || (Instr & LDAXR_MASK) == LDAPR_INST) {
+      if (ArchHelpers::Arm64::HandleAtomicLoad(Instr, GPRs, 0)) {
+        return 4;
+      }
+    } else if ((Instr & LDAXR_MASK) == STLR_INST) {
+      if (ArchHelpers::Arm64::HandleAtomicStore(Instr, GPRs, 0, StrictSplitLockMutex)) {
+        return 4;
+      }
+    } else if ((Instr & RCPC2_MASK) == LDAPUR_INST) {
+      int32_t Offset = static_cast<int32_t>(Instr) << 11 >> 23;
+      if (ArchHelpers::Arm64::HandleAtomicLoad(Instr, GPRs, Offset)) {
+        return 4;
+      }
+    } else if ((Instr & RCPC2_MASK) == STLUR_INST) {
+      int32_t Offset = static_cast<int32_t>(Instr) << 11 >> 23;
+      if (ArchHelpers::Arm64::HandleAtomicStore(Instr, GPRs, Offset, StrictSplitLockMutex)) {
+        return 4;
+      }
+    }
+    // Not an emulatable family. If the site no longer holds the faulting
+    // instruction it was backpatched while we waited: re-execute it, running
+    // the store barrier first when the patch was the DMB+STR form.
+    auto Now = std::atomic_ref<uint32_t>(PC[0]).load(std::memory_order_acquire);
+    if (Now != Instr) {
+      if ((Now & LDSTREGISTER_MASK) == STR_INST || (Now & LDSTUNSCALED_MASK) == STUR_INST) {
+        return -4;
+      }
+      return 0;
+    }
+    LogMan::Msg::EFmt("Unhandled JIT SIGBUS under bp-lock timeout: PC: 0x{:x} Instruction: 0x{:08x}\n", ProgramCounter, PC[0]);
+    return std::nullopt;
+  }
+  FEXCore::Utils::SpinWaitLock::UniqueSpinMutex lk(BPFutex, FEXCore::Utils::SpinWaitLock::adopt_lock);
 
   if ((Instr & LDAXR_MASK) == LDAR_INST ||  // LDAR*
       (Instr & LDAXR_MASK) == LDAPR_INST) { // LDAPR*

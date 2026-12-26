@@ -21,9 +21,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
-#ifndef _WIN32
+#if defined(__linux__)
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/user.h>
+#include <unistd.h>
+#elif defined(__APPLE__)
+#include <sys/mman.h>
+#include <mach/vm_page_size.h>
 #endif
 
 namespace fextl::pmr {
@@ -33,8 +38,8 @@ std::pmr::memory_resource* get_default_resource() {
 }
 } // namespace fextl::pmr
 
+#if defined(__linux__)
 namespace FEXCore::Allocator {
-#ifndef _WIN32
 MMAP_Hook mmap {::mmap};
 MUNMAP_Hook munmap {::munmap};
 
@@ -214,6 +219,52 @@ fextl::vector<MemoryRegion> CollectMemoryGaps(uintptr_t Begin, uintptr_t End, in
   FEX_UNREACHABLE;
 }
 
+// Tracks the region below the main thread stack, which is reserved for stack growth,
+// as well as the guard region directly below the stack window.
+static uintptr_t MainThreadStackReserveBegin {};
+static uintptr_t MainThreadStackWindowBegin {};
+static uintptr_t MainThreadStackWindowEnd {};
+static size_t MainThreadStackGuardSize {};
+static uintptr_t MainThreadStackGuardBegin {};
+
+// Currently, guest signal handlers leak space on the main stack
+// if they exit via longjmp instead of sigreturn. Because of this memory leak
+// we must allow the main thread stack to grow without bound. This technically
+// violates RLIMIT_STACK, but until we fix the leak, we don't have much choice.
+// TODO: Once the leak is fixed, remove this function entirely.
+bool TryGrowMainThreadStack(uintptr_t FaultAddress) {
+  // Only grow the stack when the fault is in the guard region.
+  if (FaultAddress < MainThreadStackGuardBegin || FaultAddress >= MainThreadStackWindowBegin) {
+    return false;
+  }
+
+  // Compute the required size of the stack region.
+  // Double the current stack, up to 1GB, then just add 1GB at a time.
+  constexpr size_t OneGB = 1ULL << 30;
+  const size_t RequiredSize = MainThreadStackWindowEnd - FaultAddress;
+  size_t NewSize = MainThreadStackWindowEnd - MainThreadStackWindowBegin;
+
+  while (NewSize < RequiredSize) {
+    if (NewSize < OneGB) {
+      NewSize = std::min(NewSize * 2, OneGB);
+    } else {
+      NewSize += OneGB;
+    }
+  }
+
+  // Don't grow past the bottom of the reserved region,
+  // which is where the first dynamically loaded libraries live.
+  const uintptr_t NewWindowBegin = std::max(MainThreadStackWindowEnd - NewSize, MainThreadStackReserveBegin);
+  if (mprotect(reinterpret_cast<void*>(NewWindowBegin), MainThreadStackWindowBegin - NewWindowBegin, PROT_READ | PROT_WRITE) != 0) {
+    return false;
+  }
+
+  // Move the window and the guard region below it down.
+  MainThreadStackWindowBegin = NewWindowBegin;
+  MainThreadStackGuardBegin = std::max(NewWindowBegin - MainThreadStackGuardSize, MainThreadStackReserveBegin);
+  return true;
+}
+
 fextl::vector<MemoryRegion> StealMemoryRegion(uintptr_t Begin, uintptr_t End) {
   const uintptr_t StackLocation_u64 = reinterpret_cast<uintptr_t>(alloca(0));
 
@@ -231,7 +282,7 @@ fextl::vector<MemoryRegion> StealMemoryRegion(uintptr_t Begin, uintptr_t End) {
   // If the memory bounds include the stack, blocking all memory regions will
   // limit the stack size to the current value. To allow some stack growth,
   // we don't block the memory gap directly below the stack memory but
-  // instead map it as readable+writable.
+  // instead reserve it for the stack, see TryGrowMainThreadStack.
   {
     auto StackRegionIt = std::find_if(Regions.begin(), Regions.end(), [StackLocation_u64](auto& Region) {
       return reinterpret_cast<uintptr_t>(Region.Ptr) + Region.Size > StackLocation_u64;
@@ -243,15 +294,39 @@ fextl::vector<MemoryRegion> StealMemoryRegion(uintptr_t Begin, uintptr_t End) {
 
     if (IsStackMapping && StackRegionIt != Regions.begin() &&
         reinterpret_cast<uintptr_t>(std::prev(StackRegionIt)->Ptr) + std::prev(StackRegionIt)->Size <= End) {
-      // Allocate the region under the stack as READ | WRITE so the stack can still grow
       --StackRegionIt;
 
-      auto Alloc =
-        ::mmap(StackRegionIt->Ptr, StackRegionIt->Size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_NORESERVE | MAP_PRIVATE | MAP_FIXED, -1, 0);
+      // Get the page size, so we can make sure to align on page boundaries.
+      const auto PageSize = sysconf(_SC_PAGESIZE);
+      const size_t HostPageSize = PageSize > 0 ? PageSize : FEXCore::Utils::FEX_PAGE_SIZE;
+
+      // Allocate RLIMIT_STACK worth of memory for the main thread stack, or 64MB if no limit is set.
+      struct rlimit StackLimit {};
+      size_t Size = 1ULL << 26;
+      if (getrlimit(RLIMIT_STACK, &StackLimit) == 0 && StackLimit.rlim_cur != RLIM_INFINITY) {
+        Size = std::max<size_t>(FEXCore::AlignUp(StackLimit.rlim_cur, HostPageSize), HostPageSize);
+      }
+      Size = std::min(Size, StackRegionIt->Size);
+
+      // Reserve all of the memory between the top of the stack, and the start of the next region.
+      // We must map it with PROT_NONE, otherwise the MM will assume these pages are "in use"
+      // and charge this usage towards VmData. In practice this is multiple TBs of VA space.
+      auto Alloc = ::mmap(StackRegionIt->Ptr, StackRegionIt->Size, PROT_NONE, MAP_ANONYMOUS | MAP_NORESERVE | MAP_PRIVATE | MAP_FIXED, -1, 0);
 
       LogMan::Throw::AFmt(Alloc != MAP_FAILED, "StealMemoryRegion:Stack: mmap({}, {:x}) failed: {}", fmt::ptr(StackRegionIt->Ptr),
                           StackRegionIt->Size, errno);
       LogMan::Throw::AFmt(Alloc == StackRegionIt->Ptr, "mmap returned {} instead of {}", Alloc, fmt::ptr(StackRegionIt->Ptr));
+
+      // Now determine the bounds for the stack region, and its guard region, which is used by TryGrowMainThreadStack().
+      MainThreadStackReserveBegin = reinterpret_cast<uintptr_t>(StackRegionIt->Ptr);
+      MainThreadStackWindowEnd = MainThreadStackReserveBegin + StackRegionIt->Size;
+      MainThreadStackWindowBegin = MainThreadStackWindowEnd - Size;
+      MainThreadStackGuardSize = 256 * HostPageSize;
+      MainThreadStackGuardBegin = std::max(MainThreadStackWindowBegin - MainThreadStackGuardSize, MainThreadStackReserveBegin);
+
+      // Protect the stack window.
+      const auto Result = mprotect(reinterpret_cast<void*>(MainThreadStackWindowBegin), Size, PROT_READ | PROT_WRITE);
+      LogMan::Throw::AFmt(Result == 0, "StealMemoryRegion:Stack: mprotect({:x}, {:x}) failed: {}", MainThreadStackWindowBegin, Size, errno);
 
       Regions.erase(StackRegionIt);
     }
@@ -260,7 +335,23 @@ fextl::vector<MemoryRegion> StealMemoryRegion(uintptr_t Begin, uintptr_t End) {
   // Block remaining memory gaps
   bool SupportsDontDump = true;
   for (auto RegionIt = Regions.begin(); RegionIt != Regions.end(); ++RegionIt) {
-    auto Alloc = ::mmap(RegionIt->Ptr, RegionIt->Size, PROT_NONE, MAP_ANONYMOUS | MAP_NORESERVE | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
+    void* Alloc {};
+    if (RegionIt->Ptr == nullptr) {
+      // Start of memory is special on Linux. Usually the first 16KB/32KB is reserved and can't be mapped.
+      // This is technically configurable, so walk upwards until it succeeds.
+      do {
+        Alloc = ::mmap(RegionIt->Ptr, RegionIt->Size, PROT_NONE, MAP_ANONYMOUS | MAP_NORESERVE | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
+        if (Alloc != MAP_FAILED) {
+          break;
+        }
+
+        // Update the pointer and size and try again.
+        RegionIt->Size -= 4096;
+        RegionIt->Ptr = static_cast<uint8_t*>(RegionIt->Ptr) + 4096;
+      } while (RegionIt->Size);
+    } else {
+      Alloc = ::mmap(RegionIt->Ptr, RegionIt->Size, PROT_NONE, MAP_ANONYMOUS | MAP_NORESERVE | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
+    }
 
     if (SupportsDontDump) {
       // Mark these regions as don't dump so that coredump doesn't try dumping large unmapped regions.
@@ -314,8 +405,67 @@ void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) {
     Alloc64->UnlockAfterFork(Thread, Child);
   }
 }
-#else
+} // namespace FEXCore::Allocator
+#elif defined(__APPLE__)
+namespace FEXCore::DualMap {
+int64_t WriteOffset = 0;
+} // namespace FEXCore::DualMap
 
+namespace FEXCore::Allocator {
+MMAP_Hook mmap {::mmap};
+MUNMAP_Hook munmap {::munmap};
+
+uint64_t HostVASize {};
+
+void VirtualName(const char* Name, void* Ptr, size_t Size) {
+  // No-op on Apple (no PR_SET_VMA equivalent)
+}
+
+void SetupHooks(size_t PageSize) {
+  // No custom allocator hooks on Apple
+}
+
+void ClearHooks() {
+  FEXCore::Allocator::mmap = ::mmap;
+  FEXCore::Allocator::munmap = ::munmap;
+}
+
+FEX_DEFAULT_VISIBILITY size_t DetermineVASize() {
+  if (HostVASize) {
+    return HostVASize;
+  }
+  // Apple arm64 typically has 36-bit or 39-bit VA for userspace
+  // Return 39 as a reasonable default
+  HostVASize = 39;
+  return HostVASize;
+}
+
+fextl::vector<MemoryRegion> StealMemoryRegion(uintptr_t Begin, uintptr_t End) {
+  // Not supported on Apple
+  return {};
+}
+
+fextl::vector<MemoryRegion> Setup48BitAllocatorIfExists(size_t PageSize) {
+  return {};
+}
+
+void ReclaimMemoryRegion(const fextl::vector<MemoryRegion>& Regions) {
+  for (const auto& Region : Regions) {
+    ::munmap(Region.Ptr, Region.Size);
+  }
+}
+
+void LockBeforeFork(FEXCore::Core::InternalThreadState* Thread) {}
+void UnlockAfterFork(FEXCore::Core::InternalThreadState* Thread, bool Child) {}
+
+} // namespace FEXCore::Allocator
+#else
+// _WIN32 (incl. the ARM64EC PE / WoW64 builds). Provide the hook-pointer
+// allocator API that upstream FEX-2607 introduced (VirtualTHPControl + the
+// HookPtrs SetupHooks signature). Matches FEX-2607's Windows #else branch.
+// DualMap::WriteOffset is intentionally NOT defined here — the EC PE gets it
+// from Source/Windows/ARM64EC/Module.cpp (defining it here would duplicate).
+namespace FEXCore::Allocator {
 void VirtualNameNOP(const char*, const void*, size_t) {}
 void VirtualTHPNOP(const void* Ptr, size_t Size, THPControl Control) {}
 
@@ -327,6 +477,68 @@ void SetupHooks(size_t PageSize, HookPtrs Ptrs) {
   VirtualTHPControl = Ptrs.VirtualTHPControl;
   SetupAllocatorHooks(VirtualName);
 }
-
-#endif
 } // namespace FEXCore::Allocator
+#endif
+
+#ifdef FEX_IOS_HOST
+extern "C" {
+extern uintptr_t ios_fex_band_base;
+extern uintptr_t ios_fex_band_end;
+}
+#endif
+
+namespace fextl {
+/* iOS-Madeira ml798: name a failed container allocation, then stop.
+ *
+ * Deliberately allocation-free and format-free. This runs BECAUSE an allocation
+ * just failed, so anything that allocates to describe the failure can fail in
+ * turn -- an earlier probe died formatting its own log text and reported the
+ * message as an exception code. Everything here is a fixed stack buffer and
+ * manual hex, in the same style the VA band selector uses for the same reason.
+ *
+ * The band is reported alongside the request because the two together are the
+ * whole diagnosis: a request that fits comfortably inside an exhausted band is
+ * a different bug from a request larger than the band ever was. */
+[[noreturn]] void ReportAllocationFailure(std::size_t Alignment, std::size_t Bytes) {
+  char Buf[224];
+  size_t i = 0;
+  auto Cat = [&](const char* S) {
+    while (*S && i < sizeof(Buf) - 1) {
+      Buf[i++] = *S++;
+    }
+  };
+  auto Hex = [&](unsigned long long V) {
+    const char* D = "0123456789abcdef";
+    Cat("0x");
+    int Shift = 60, Started = 0;
+    for (; Shift >= 0; Shift -= 4) {
+      int Nib = (int)((V >> Shift) & 0xf);
+      if (Nib || Started || !Shift) {
+        if (i < sizeof(Buf) - 1) {
+          Buf[i++] = D[Nib];
+        }
+        Started = 1;
+      }
+    }
+  };
+
+  Cat("[alloc-fail] ml798 FEXAlloc could not allocate bytes=");
+  Hex(Bytes);
+  Cat(" align=");
+  Hex(Alignment);
+#ifdef FEX_IOS_HOST
+  Cat(" band=");
+  Hex((unsigned long long)ios_fex_band_base);
+  Cat("..");
+  Hex((unsigned long long)ios_fex_band_end);
+#endif
+  Cat(" -- no value can be returned that a caller could act on (FEXCore is "
+      "-fno-exceptions), so stopping here instead of letting the NULL be "
+      "written through\n");
+  Buf[i] = 0;
+
+  LogMan::Msg::EFmt("{}", Buf);
+  FEX_TRAP_EXECUTION;
+  __builtin_unreachable();
+}
+} // namespace fextl

@@ -2,13 +2,19 @@
 
 #include "Common/CPUInfo.h"
 
+#include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/HostFeatures.h>
 #include <FEXCore/fextl/fmt.h>
+#include <FEXCore/Utils/LogManager.h>
 
 #include <windows.h>
 
+#include <cstdlib>
+#include <cstring>
+
 #include "CPUFeatures.h"
+#include "FEXUnixLib.h"
 
 namespace {
 
@@ -43,26 +49,179 @@ class CPUFeaturesFromRegistry final : public FEX::CPUFeatures {
 public:
   explicit CPUFeaturesFromRegistry(HKEY Key) {
     ISAR0.SetReg(ReadRegU64(Key, "CP 4030"));
+    ISAR1.SetReg(ReadRegU64(Key, "CP 4031"));
+    ISAR2.SetReg(ReadRegU64(Key, "CP 4032"));
+    ISAR3.SetReg(ReadRegU64(Key, "CP 4033"));
+
+    MMFR0.SetReg(ReadRegU64(Key, "CP 4038"));
+    MMFR1.SetReg(ReadRegU64(Key, "CP 4039"));
+    MMFR2.SetReg(ReadRegU64(Key, "CP 403A"));
+    MMFR3.SetReg(ReadRegU64(Key, "CP 403B"));
+
     PFR0.SetReg(ReadRegU64(Key, "CP 4020"));
     PFR1.SetReg(ReadRegU64(Key, "CP 4021"));
-    ISAR1.SetReg(ReadRegU64(Key, "CP 4031"));
-    MMFR0.SetReg(ReadRegU64(Key, "CP 4038"));
-    MMFR2.SetReg(ReadRegU64(Key, "CP 403A"));
+    PFR2.SetReg(ReadRegU64(Key, "CP 4022"));
+
     ZFR0.SetReg(ReadRegU64(Key, "CP 4024"));
-    MMFR1.SetReg(ReadRegU64(Key, "CP 4039"));
-    ISAR2.SetReg(ReadRegU64(Key, "CP 4032"));
+    SMFR0.SetReg(ReadRegU64(Key, "CP 4025"));
     DCZID.SetReg(Get_DCZID_EL0());
     FillFeatureFlags();
   }
 };
 
-FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum HostType, uint32_t ProcessPID) {
+FEX::CPUFeatures FetchCPUFeatures() {
   HKEY Key = OpenProcessorKey(0);
   if (!Key) {
     ERROR_AND_DIE_FMT("Couldn't detect CPU features");
   }
 
   CPUFeaturesFromRegistry Features(Key);
+  RegCloseKey(Key);
+  return Features;
+}
+
+FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostFeatures::HostTypeEnum HostType, uint32_t ProcessPID) {
+#ifdef FEX_IOS_HOST
+  /* iOS-Madeira: registry has nothing useful here (Hardware\... reg keys
+   * aren't populated). Synthesize a minimal HostFeatures manually with
+   * baseline ARMv8.2 features that Apple Silicon supports. */
+  FEXCore::HostFeatures HostFeatures = {};
+  HostFeatures.DCacheLineLog2 = 4;
+  HostFeatures.SupportsCacheMaintenanceOps = !IsWine;
+  HostFeatures.SupportsAES = true;
+  HostFeatures.SupportsCRC = true;
+  HostFeatures.SupportsAtomics = true;
+  HostFeatures.SupportsRCPC = true;
+  HostFeatures.SupportsSHA = true;
+  HostFeatures.SupportsPMULL_128Bit = true;
+  HostFeatures.SupportsFCMA = true;
+  HostFeatures.SupportsFlagM = true;
+  HostFeatures.SupportsFlagM2 = true;
+  HostFeatures.SupportsAFP = true;
+
+#if defined(FEX_IOS_HOST)
+  /* The list above assumes the newest cores. A wrong `true` is silent corruption (FEAT_AFP claimed
+   * on a core without it leaves FPCR.NEP RES0, so every scalar SSE operation zeroes the upper lanes
+   * of its destination) or SIGILL: FEX emits AXFLAG/XAFLAG (FlagM2) and CFINV, RMIF, SETF8/16
+   * (FlagM) for ordinary x86 flag handling, and A12 has neither, A13 no FlagM2, so a 64-bit game
+   * there stopped with STATUS_ILLEGAL_INSTRUCTION (0xC000001D). This module cannot call sysctl, but
+   * the app can: it publishes `FEX_MADEIRA_HOSTPROBE=AFP=0,FLAGM=1,...` ("?" when a sysctl does not
+   * exist). Only an explicit `=0` turns a feature off; no variable, or "?", keeps the assumption.
+   * Both modules; FEX has a fallback for each feature. */
+  if (const char* Probe = getenv("FEX_MADEIRA_HOSTPROBE")) {
+    const auto Absent = [Probe](const char* Key) {
+      const size_t Len = strlen(Key);
+      for (const char* p = Probe; (p = strstr(p, Key)) != nullptr; p += Len) {
+        const bool AtStart = p == Probe || p[-1] == ',';
+        if (AtStart && p[Len] == '=') {
+          return p[Len + 1] == '0';
+        }
+      }
+      return false;
+    };
+    if (Absent("AFP")) HostFeatures.SupportsAFP = false;
+    if (Absent("FLAGM")) HostFeatures.SupportsFlagM = false;
+    if (Absent("FLAGM2")) HostFeatures.SupportsFlagM2 = false;
+    if (Absent("FCMA")) HostFeatures.SupportsFCMA = false;
+    if (Absent("RCPC")) HostFeatures.SupportsRCPC = false;
+    if (Absent("AES")) HostFeatures.SupportsAES = false;
+    if (Absent("PMULL")) HostFeatures.SupportsPMULL_128Bit = false;
+    if (Absent("SHA")) HostFeatures.SupportsSHA = false;
+    if (Absent("CRC")) HostFeatures.SupportsCRC = false;
+    if (Absent("ATOMICS")) HostFeatures.SupportsAtomics = false;
+  }
+#endif
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  /* ml1231 (local Madeira change, not for upstream): two host features for the
+   * 64-bit (ARM64EC) module, where Unity-class games spend their CPU.
+   *
+   * FEAT_LRCPC2 lets a TSO guest access [reg+disp] be one LDAPUR/STLUR instead of
+   * an ADD plus LDAPR/STLR; in Ori and the Will of the Wisps' hot JIT code nearly every LDAPR had that ADD
+   * in front of it. Armv8.4 made it mandatory, so every core that runs this has
+   * it, but a wrong `true` is SIGILL, so it is taken only from an explicit
+   * LRCPC2=1 in the app's sysctl probe (FEX_MADEIRA_HOSTPROBE). The WOW64 build is
+   * left alone: its guest window folds every displacement into the address.
+   *
+   * FEAT_AFP is switched OFF by default. With it, FEX writes FPCR on every entry to
+   * and exit from JIT code (FillSpecialRegs / SpillStaticRegs / ExitFunctionEC),
+   * i.e. twice per x64 -> ARM64EC call, and an FPCR write is expensive on Apple
+   * cores: ~9% of Ori and the Will of the Wisps' render-thread samples sat on the instruction after the
+   * write in ExitFunctionEC. Without AFP, FEX takes its ordinary path for scalar
+   * SSE (an extra INS per op), which is what most ARM64 hosts run.
+   *
+   * FEX_HOSTFEATURES=enableafp restores AFP (when the probe does not say AFP=0);
+   * FEX_HOSTFEATURES=disablelrcpc2 turns the offset forms off. */
+  {
+    const char* Probe = getenv("FEX_MADEIRA_HOSTPROBE");
+    const auto Has = [Probe](const char* Key, char Want) {
+      if (!Probe) {
+        return false;
+      }
+      const size_t Len = strlen(Key);
+      for (const char* p = Probe; (p = strstr(p, Key)) != nullptr; p += Len) {
+        const bool AtStart = p == Probe || p[-1] == ',';
+        if (AtStart && p[Len] == '=') {
+          return p[Len + 1] == Want;
+        }
+      }
+      return false;
+    };
+    FEX_CONFIG_OPT(HostFeaturesOverride, HOSTFEATURES);
+    const uint64_t Override = HostFeaturesOverride();
+
+    HostFeatures.SupportsTSOImm9 = Has("LRCPC2", '1') && !(Override & FEXCore::Config::HostFeatures::DISABLELRCPC2);
+    HostFeatures.SupportsAFP = (Override & FEXCore::Config::HostFeatures::ENABLEAFP) && !Has("AFP", '0');
+    LogMan::Msg::IFmt("FEX: ml1231 iOS ARM64EC host features: LRCPC2={} AFP={} (probe {})", HostFeatures.SupportsTSOImm9,
+                      HostFeatures.SupportsAFP, Probe ? Probe : "none");
+  }
+#endif
+  /* iOS-Madeira: FEX 2612.1 advertises HTT=1 in CPUID 01h and copies
+   * CPUID 01h.EBX[23:16] (= CPUMIDRs.size()) into CpuInfo.MaximumProcessors.
+   * Populate one MIDR=0 entry per real logical core reported by the host app
+   * (FEX_MADEIRA_HOST_CORES, clamped 1..255; fallback 1 when unset). */
+  uint32_t HostCores = 1;
+  if (const char* CoresEnv = getenv("FEX_MADEIRA_HOST_CORES")) {
+    char* End = nullptr;
+    unsigned long Parsed = strtoul(CoresEnv, &End, 10);
+    if (End != CoresEnv && *End == '\0' && Parsed >= 1 && Parsed <= 255) {
+      HostCores = static_cast<uint32_t>(Parsed);
+    }
+  }
+  HostFeatures.CPUMIDRs.reserve(HostCores);
+  for (uint32_t i = 0; i < HostCores; ++i) {
+    HostFeatures.CPUMIDRs.push_back(0u);
+  }
+  HostFeatures.ProcessFeatures.HostType = HostType;
+  HostFeatures.ProcessFeatures.Is64BitMode = HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec;
+  HostFeatures.SupportsCPUIndexInTPIDRRO = false;
+  HostFeatures.ProcessPID = ProcessPID;
+  /* iOS-Madeira: AVX/AVX2 stay off (titles that check CPUID take their SSE
+   * paths), but a game built for AVX dies on its first VEX instruction. The app
+   * sets MADEIRA_FEX_AVX=1 for such a game; FEX then runs AVX through its
+   * 128-bit emulation. CPUID, XCR0 and IsProcessorFeaturePresent all derive
+   * from SupportsAVX. AVX is unsupported for WOW64, as on other hosts.
+   * BCD: MADEIRA_FEX_AVX=2 is the same but CPUID reports AVX without AVX2 (VAES,
+   * VPCLMULQDQ hidden too): for a game that demands AVX while its libraries
+   * (Bink 2 video) should keep their pre-AVX2 paths. Set it with the game's own
+   * line env.MADEIRA_FEX_AVX = 2. */
+  if (const char* Avx = getenv("MADEIRA_FEX_AVX");
+      Avx && (Avx[0] == '1' || (Avx[0] == '2' && Avx[1] == '\0')) && HostType != FEXCore::HostFeatures::HostTypeEnum::Wow64) {
+    HostFeatures.SupportsAVXInst = true;
+    HostFeatures.SupportsAES256 = HostFeatures.SupportsAES;
+    if (Avx[0] == '1') {
+      LogMan::Msg::IFmt("[fex-avx] MADEIRA_FEX_AVX=1: AVX and AVX2 reported and emulated");
+    } else {
+      LogMan::Msg::IFmt("[fex-avx] MADEIRA_FEX_AVX=2: AVX reported and emulated, AVX2 not reported");
+    }
+  }
+  return HostFeatures;
+#else
+  FEX::CPUFeatures Features = FetchCPUFeatures();
+
+  HKEY Key = OpenProcessorKey(0);
+  if (!Key) {
+    ERROR_AND_DIE_FMT("Couldn't detect CPU features");
+  }
 
   uint64_t CTR = ReadRegU64(Key, "CP 5801");
   uint64_t MIDR = ReadRegU64(Key, "CP 4000");
@@ -75,22 +234,21 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
     RegCloseKey(Key);
   }
 
-  FEX::FetchHostFeatures(Features, HostFeatures, !IsWine, CTR, MIDR);
+  FEX::FetchHostFeatures(Features, HostFeatures, IsWine, CTR, MIDR);
 
   // Force-disable SVE until wine/windows gain support for SVE context save/restore
-  HostFeatures.SupportsSVE128 = false;
-  HostFeatures.SupportsSVE256 = false;
+  HostFeatures.ProcessFeatures.SupportsSVE128 = false;
+  HostFeatures.ProcessFeatures.SupportsSVE256 = false;
 
-  HostFeatures.SupportsCPUIndexInTPIDRRO = !IsWine;
+  HostFeatures.SupportsCPUIndexInTPIDRRO = !IsWine || FEX::Windows::UnixLib::SupportsTPIDRRO_CPU();
 
-  HostFeatures.HostType = HostType;
   HostFeatures.ProcessPID = ProcessPID;
 
-  if (HostType == FEXCore::HostFeatures::HostTypeEnum::Wow64) {
-    // AVX is unsupported for WOW64
-    HostFeatures.SupportsAVX = false;
-  }
+  HostFeatures.ProcessFeatures.HostType = HostType;
+  HostFeatures.ProcessFeatures.Is64BitMode = HostType == FEXCore::HostFeatures::HostTypeEnum::Arm64ec;
+
   return HostFeatures;
+#endif
 }
 
 CPUFeatures::CPUFeatures(FEXCore::Context::Context& CTX) {
@@ -130,6 +288,8 @@ CPUFeatures::CPUFeatures(FEXCore::Context::Context& CTX) {
   CpuInfo.ProcessorRevision = (FamilyIdentifier & 0xf0000) >> 4;                                // Extended Model
   CpuInfo.ProcessorRevision |= (FamilyIdentifier & 0xf0) << 4;                                  // Model
   CpuInfo.ProcessorRevision |= FamilyIdentifier & 0xf;                                          // Stepping
+  // 8-bits in CPUID 01.ebx for up to 256 cores.
+  CpuInfo.MaximumProcessors = (CPUIDResult01.ebx >> 16) & 0xFF;
 }
 
 bool CPUFeatures::IsFeaturePresent(uint32_t Feature) {
@@ -162,6 +322,7 @@ bool CPUFeatures::IsFeaturePresent(uint32_t Feature) {
 }
 
 void CPUFeatures::UpdateInformation(SYSTEM_CPU_INFORMATION* Info) {
+  Info->MaximumProcessors = CpuInfo.MaximumProcessors;
   Info->ProcessorArchitecture = CpuInfo.ProcessorArchitecture;
   Info->ProcessorLevel = CpuInfo.ProcessorLevel;
   Info->ProcessorRevision = CpuInfo.ProcessorRevision;

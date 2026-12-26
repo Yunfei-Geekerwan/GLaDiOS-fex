@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-#include <FEXCore/Utils/PrctlUtils.h>
-
+// BCD 2026-12-17: the native Apple system allocator has no prctl dependency.
 #ifdef ENABLE_FEX_ALLOCATOR
+#include <FEXCore/Utils/PrctlUtils.h>
 #include <rpmalloc/rpmalloc.h>
 #ifndef _WIN32
 #include <sys/prctl.h>
@@ -13,7 +13,12 @@
 #endif
 
 #include <cstdint>
+#ifdef __APPLE__
+#include <stdlib.h>
+#include <malloc/malloc.h>
+#else
 #include <malloc.h>
+#endif
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -27,9 +32,13 @@ using vma_name_hook_type = void (*)(const char* name, const void* address, size_
 #ifdef ENABLE_FEX_ALLOCATOR
 typedef void* (*rp_mmap_hook_type)(size_t size, size_t alignment, size_t* offset, size_t* mapped_size);
 typedef void (*rp_munmap_hook_type)(void* address, size_t offset, size_t mapped_size);
+typedef void (*rp_mcommit_hook_type)(void* address, size_t size);
+typedef void (*rp_mdecommit_hook_type)(void* address, size_t size);
 typedef void (*vma_name_hook_type)(const char* name, const void* address, size_t size);
 extern "C" rp_mmap_hook_type rp_mmap_hook;
 extern "C" rp_munmap_hook_type rp_munmap_hook;
+extern "C" rp_mcommit_hook_type rp_mcommit_hook;
+extern "C" rp_mdecommit_hook_type rp_mdecommit_hook;
 extern "C" vma_name_hook_type rp_name_hook;
 
 #ifndef _WIN32
@@ -61,37 +70,79 @@ static rpmalloc_config_t global_config {
   .unmap_on_finalize = 0,
 };
 
+// iOS-Madeira (ml107-ml109): threads that enter FEX without passing through
+// InitCRTThread (wine loader threads during EC child boot) have no rpmalloc
+// thread heap, so every hook below returned NULL/failed. The observed death:
+// LogMan::Msg::MFmtImpl -> aligned_alloc == NULL -> unchecked memmove(NULL)
+// -> c0000005 in ntdll memcpy, killing the child before the message it was
+// formatting ever surfaced. Lazily initialize the thread heap at the hook
+// boundary; rpmalloc_is_thread_initialized() is a cheap TLS read.
+
+#ifdef FEX_IOS_HOST
+extern "C" void fex_ios_rpm_lock(void);
+extern "C" void fex_ios_rpm_unlock(void);
+namespace { struct IosRpmGuard { IosRpmGuard() { fex_ios_rpm_lock(); } ~IosRpmGuard() { fex_ios_rpm_unlock(); } }; }
+#define IOS_RPM_GUARD() IosRpmGuard ios_rpm_guard_
+#else
+#define IOS_RPM_GUARD() ((void)0)
+#endif
+
+static inline void EnsureThreadHeap() {
+  if (!::rpmalloc_is_thread_initialized()) {
+    ::rpmalloc_thread_initialize();
+  }
+}
+
 void* malloc(size_t size) {
+  IOS_RPM_GUARD();
+  EnsureThreadHeap();
   return ::rpmalloc(size);
 }
 void* calloc(size_t n, size_t size) {
+  IOS_RPM_GUARD();
+  EnsureThreadHeap();
   return ::rpcalloc(n, size);
 }
 void* memalign(size_t align, size_t s) {
+  IOS_RPM_GUARD();
+  EnsureThreadHeap();
   return ::rpmemalign(align, s);
 }
 void* valloc(size_t size) {
+  IOS_RPM_GUARD();
+  EnsureThreadHeap();
   return ::rpaligned_alloc(global_config.page_size, size);
 }
 int posix_memalign(void** r, size_t a, size_t s) {
   void* ptr;
+  IOS_RPM_GUARD();
+  EnsureThreadHeap();
   auto res = ::rpposix_memalign(&ptr, a, s);
   *r = ptr;
   return res;
 }
 void* realloc(void* ptr, size_t size) {
+  IOS_RPM_GUARD();
+  EnsureThreadHeap();
   return ::rprealloc(ptr, size);
 }
 void free(void* ptr) {
+  IOS_RPM_GUARD();
+  EnsureThreadHeap();
   return ::rpfree(ptr);
 }
 size_t malloc_usable_size(void* ptr) {
+  IOS_RPM_GUARD();
   return ::rpmalloc_usable_size(ptr);
 }
 void* aligned_alloc(size_t a, size_t s) {
+  IOS_RPM_GUARD();
+  EnsureThreadHeap();
   return ::rpaligned_alloc(a, s);
 }
 void aligned_free(void* ptr) {
+  IOS_RPM_GUARD();
+  EnsureThreadHeap();
   return ::rpfree(ptr);
 }
 
@@ -112,8 +163,11 @@ static void* FEX_rp_mmap(size_t size, size_t alignment, size_t* offset, size_t* 
     alignment = 0;
   }
 
+  // Protect with PROT_NONE so that the whole heap is not charged against VmData.
+  // In the memory commit callback, FEX_rp_memory_commit, we reprotect with
+  // PROT_READ | PROT_WRITE to commit memory on demand.
   size_t map_size = AlignUp(size + alignment, global_config.page_size);
-  auto ptr = fex_mmap_hook(0, map_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+  auto ptr = fex_mmap_hook(0, map_size, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
 
   if (ptr == MAP_FAILED) {
     ptr = nullptr;
@@ -149,7 +203,9 @@ static void* FEX_rp_mmap(size_t size, size_t alignment, size_t* offset, size_t* 
 }
 
 static void FEX_rp_memory_commit(void* address, size_t size) {
-  // NOP-implementation.
+  if (mprotect(address, size, PROT_READ | PROT_WRITE)) {
+    fprintf(stderr, "Failed to commit VMA region.");
+  }
 }
 
 static void FEX_rp_memory_decommit(void* address, size_t size) {
@@ -158,6 +214,11 @@ static void FEX_rp_memory_decommit(void* address, size_t size) {
   }
 
   if (madvise(address, size, MADV_DONTNEED)) {
+    fprintf(stderr, "Failed to decommit VMA region.");
+  }
+
+  // Drop the protections back to PROT_NONE so the pages are no longer charged towards VmData.
+  if (mprotect(address, size, PROT_NONE)) {
     fprintf(stderr, "Failed to decommit VMA region.");
   }
 }
@@ -190,11 +251,18 @@ void InitializeAllocator(size_t PageSize) {
   rpmalloc_initialize_config(&global_interface, &global_config);
   rp_mmap_hook = FEX_rp_mmap;
   rp_munmap_hook = FEX_rp_memory_unmap;
+  rp_mcommit_hook = FEX_rp_memory_commit;
+  rp_mdecommit_hook = FEX_rp_memory_decommit;
   rp_name_hook = LocalVirtualName;
 }
 #else
 void SetupAllocatorHooks(vma_name_hook_type NameHook) {
+#if defined(FEX_IOS_HOST)
+  // BCD iOS, 2026-12-17: the arena-aware rpmalloc port has no VMA naming hook.
+  (void)NameHook;
+#else
   rp_name_hook = NameHook;
+#endif
 }
 #endif
 
@@ -211,12 +279,29 @@ void* calloc(size_t n, size_t size) {
   return ::calloc(n, size);
 }
 void* memalign(size_t align, size_t s) {
+#ifdef __APPLE__
+  // posix_memalign requires alignment >= sizeof(void*) and power of 2
+  if (align < sizeof(void*)) align = sizeof(void*);
+  void* ptr = nullptr;
+  ::posix_memalign(&ptr, align, s);
+  return ptr;
+#else
   return ::memalign(align, s);
+#endif
 }
 void* valloc(size_t size) {
+#ifdef __APPLE__
+  void* ptr = nullptr;
+  ::posix_memalign(&ptr, 4096, size);
+  return ptr;
+#else
   return ::valloc(size);
+#endif
 }
 int posix_memalign(void** r, size_t a, size_t s) {
+#ifdef __APPLE__
+  if (a < sizeof(void*)) a = sizeof(void*);
+#endif
   return ::posix_memalign(r, a, s);
 }
 void* realloc(void* ptr, size_t size) {
@@ -226,10 +311,22 @@ void free(void* ptr) {
   return ::free(ptr);
 }
 size_t malloc_usable_size(void* ptr) {
+#ifdef __APPLE__
+  return ::malloc_size(ptr);
+#else
   return ::malloc_usable_size(ptr);
+#endif
 }
 void* aligned_alloc(size_t a, size_t s) {
+#ifdef __APPLE__
+  // posix_memalign requires alignment >= sizeof(void*) and power of 2
+  if (a < sizeof(void*)) a = sizeof(void*);
+  void* ptr = nullptr;
+  ::posix_memalign(&ptr, a, s);
+  return ptr;
+#else
   return ::aligned_alloc(a, s);
+#endif
 }
 void aligned_free(void* ptr) {
   return ::free(ptr);

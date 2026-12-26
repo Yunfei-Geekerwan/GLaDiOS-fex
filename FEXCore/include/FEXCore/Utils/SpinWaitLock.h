@@ -101,6 +101,13 @@ static inline uint64_t LoadExclusive(uint64_t* Futex) {
   return Result;
 }
 
+#ifdef __APPLE__
+// On Apple, size_t (unsigned long) is distinct from uint64_t (unsigned long long)
+static inline unsigned long LoadExclusive(unsigned long* Futex) {
+  return static_cast<unsigned long>(LoadExclusive(reinterpret_cast<uint64_t*>(Futex)));
+}
+#endif
+
 static inline uint8_t WFELoadAtomic(uint8_t* Futex) {
   uint8_t Result {};
   __asm volatile(SPINLOOP_8BIT : [Result] "=r"(Result), [Futex] "+r"(Futex)::"memory");
@@ -128,6 +135,12 @@ static inline uint64_t WFELoadAtomic(uint64_t* Futex) {
 
   return Result;
 }
+
+#ifdef __APPLE__
+static inline unsigned long WFELoadAtomic(unsigned long* Futex) {
+  return static_cast<unsigned long>(WFELoadAtomic(reinterpret_cast<uint64_t*>(Futex)));
+}
+#endif
 
 template<typename Pred, typename T>
 static inline void WaitPred(T* Futex, T ComparisonValue) {
@@ -318,6 +331,11 @@ static inline void unlock(T* Futex) {
 #undef SPINLOOP_16BIT
 #undef SPINLOOP_32BIT
 #undef SPINLOOP_64BIT
+// iOS-Madeira ml472: tag type for adopting a futex already acquired by the
+// caller (e.g. a bounded/stamped acquire); the destructor still releases.
+struct adopt_lock_t {};
+inline constexpr adopt_lock_t adopt_lock {};
+
 template<typename T>
 class UniqueSpinMutex final {
 public:
@@ -331,6 +349,9 @@ public:
     : Futex {Futex} {
     FEXCore::Utils::SpinWaitLock::lock(Futex);
   }
+
+  UniqueSpinMutex(T* Futex, adopt_lock_t)
+    : Futex {Futex} {}
 
   ~UniqueSpinMutex() {
     FEXCore::Utils::SpinWaitLock::unlock(Futex);

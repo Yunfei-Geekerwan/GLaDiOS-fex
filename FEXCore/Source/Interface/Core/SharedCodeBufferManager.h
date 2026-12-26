@@ -12,6 +12,8 @@ $end_info$
 #include <FEXCore/Utils/SignalScopeGuards.h>
 #include <FEXCore/Utils/TypeDefines.h>
 
+#include <atomic>
+#include <mutex>
 #include <cstddef>
 #include <cstdint>
 
@@ -126,9 +128,20 @@ public:
   // Subsequent calls to GetLatest will point to the returned buffer.
   fextl::shared_ptr<CodeBuffer> StartMaximalCodeBuffer();
 
+#ifdef FEX_IOS_HOST
+  // Only compare identities. The compiling thread owns a strong reference to Buffer.
+  bool IsCurrent(const CodeBuffer* Buffer) const {
+    return Published.load(std::memory_order_acquire) == Buffer;
+  }
+#endif
+
   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
 
 private:
+#ifdef FEX_IOS_HOST
+  std::mutex LatestMutex;
+  std::atomic<const CodeBuffer*> Published {};
+#endif
   fextl::shared_ptr<CodeBuffer> Latest;
 
   fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
+#include <chrono>
 #include "Interface/Context/Context.h"
 #include <FEXCore/Utils/LogManager.h>
 #include <FEXCore/Utils/SHMStats.h>
@@ -29,9 +31,31 @@ struct LookupCacheWriteLockToken : public LookupCacheBaseLockToken {
 private:
   // Only constructible by GuestToHostMap
   friend struct GuestToHostMap;
+  /* iOS-Madeira ml452 (#74): manual RAII instead of lock_guard so a token
+   * constructed while this thread ALREADY write-owns the mutex no-ops (the
+   * fault-handler re-entry chain: outer swap holds L'-write → nested compile
+   * → nested swap re-acquires — the write→write self-park that stalled
+   * ml449/ml451 runs).  Pairing is per-token: unlock iff this token locked. */
+  /* ml453: nested-aware acquire DISABLED — the ml452 grant let the nested
+   * emission reach its buffer-full branch, whose ClearCodeCache swap loops
+   * against the outer emission's state: 196k tail refusals + 65k AV retries
+   * in 2 minutes, phys to 4085MB (jetsam kill).  The self-park it replaced is
+   * the lesser harm until the re-entry path (ra=0x1369f718c, task #69) gets a
+   * nested-safe buffer-full strategy. */
   LookupCacheWriteLockToken(FEXCore::Utils::WritePriorityMutex::Mutex& Mutex)
-    : Lock {Mutex} {}
-  std::lock_guard<FEXCore::Utils::WritePriorityMutex::Mutex> Lock;
+    : LockRef {Mutex}
+    , Locked {(Mutex.lock(), true)} {}
+  FEXCore::Utils::WritePriorityMutex::Mutex& LockRef;
+  bool Locked;
+
+public:
+  ~LookupCacheWriteLockToken() {
+    if (Locked) {
+      LockRef.unlock();
+    }
+  }
+  LookupCacheWriteLockToken(const LookupCacheWriteLockToken&) = delete;
+  LookupCacheWriteLockToken& operator=(const LookupCacheWriteLockToken&) = delete;
 };
 
 struct LookupCacheReadLockToken : public LookupCacheBaseLockToken {
@@ -235,7 +259,30 @@ public:
     // If host pointer was found in L2 or L3, then add it to the counter.
     // Keeping track not L1 misses, but specifically L2/L3 hits.
     ++L2L3CacheHits;
+#ifdef FEX_IOS_HOST
+    {   /* ml1124: process-wide L1-miss rate (every 2^20 misses, with the time) */
+      static std::atomic<uint64_t> IosL1Misses {0};
+      static std::atomic<int64_t> IosL1LastNs {0};
+      const uint64_t M = IosL1Misses.fetch_add(1, std::memory_order_relaxed) + 1;
+      if ((M & 0xfffff) == 0) {
+        const int64_t Now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const int64_t Last = IosL1LastNs.exchange(Now, std::memory_order_relaxed);
+        if (Last) LogMan::Msg::EFmt("[l1-miss] ml1124 {} L1 misses total, {:.0f}/s over the last 2^20", M, 1048576.0 * 1e9 / double(Now - Last));
+      }
+    }
+#endif
 
+#ifdef FEX_IOS_HOST
+    /* ml1059: this runs on EVERY L1 miss, and system_clock::now() is a call through a
+     * GetProcAddress'd kernelbase pointer. On iOS such a pointer names the image's
+     * non-executable backing, so each call is an exec fault -> Mach exception ->
+     * redirect to the pool copy: measured as the exception thread pinned at 32-54%
+     * CPU and the hottest guest threads stalling a kernel round trip per lookup miss
+     * (>= 1.38M redirects at this one pc in a 10-minute run). The heuristic only
+     * needs a coarse rate, so look at the clock once per 256 hits; the hit COUNT
+     * stays exact. */
+    if (L2L3CacheHits & 0xff) return;
+#endif
     const auto CurrentTime = std::chrono::system_clock::now();
     const auto Period = CurrentTime - LastPeriod;
     if (Period >= SamplePeriod) {
@@ -310,12 +357,24 @@ public:
   // Invalidates L1/L2 for a given guest block
   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
     // Do L1
-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
-    if (L1Entry.GuestCode == Address) {
-      L1Entry.GuestCode = 0;
-      // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
-      // This is a soft guarantee for cross thread invalidation, as atomics are not used
-      // and it hasn't been thoroughly tested
+#if defined(_WIN32)
+    // A dynamic L1 changes size, and an entry stays at the index the size of its time gave it: check
+    // the index under every size up to the current one. Missed, the entry came back to life when the
+    // cache returned to that size and sent the address to its old translation (HotSpot, rewriting
+    // code it runs, failed one launch in three). Entries past the current size were decommitted when
+    // the cache shrank.
+    for (size_t Entries = DynamicL1Cache() ? MIN_L1_ENTRIES : L1PointerMask + 1; Entries <= L1PointerMask + 1; Entries <<= 1) {
+      auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & (Entries - 1)];
+#else
+    {
+      auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
+#endif
+      if (L1Entry.GuestCode == Address) {
+        L1Entry.GuestCode = 0;
+        // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
+        // This is a soft guarantee for cross thread invalidation, as atomics are not used
+        // and it hasn't been thoroughly tested
+      }
     }
 
     if (!DisableL2Cache()) {
@@ -371,7 +430,11 @@ public:
     return L1PointerMask << FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry));
   }
   uintptr_t GetPagePointer() const {
-    return PagePointer;
+    // ml606: publish NULL when there is no L2 region. The JIT never loads
+    // Pointers.L2Pointer in this mode (Dispatcher.cpp:279), so a null here is
+    // inert — and if anything ever does dereference it, it faults at 0 rather
+    // than wandering into whatever now lives at the old address.
+    return L2Enabled ? PagePointer : 0;
   }
   uintptr_t GetVirtualMemorySize() const {
     return VirtualMemSize;
@@ -460,12 +523,62 @@ private:
 
   size_t TotalCacheSize;
 
+  // iOS-Madeira ml606: L1-ONLY LAYOUT when the L2 cache is disabled.
+  //
+  // The full layout is [L2 page table][CODE_SIZE arena][L1] contiguous — on iOS
+  // 16MB + 32MB + 2MB = 50MB per guest thread, and FEX_IOS_HOST COMMITS it all
+  // up front (the auto-commit-on-AV path doesn't work here). DisableL2Cache
+  // defaults to TRUE and Dispatcher.cpp:279 emits `b(&NoBlock)` instead of any
+  // L2 lookup when it is set, so on the shipping config those 48MB per thread
+  // were allocated, committed and scrubbed but never read. ml605 had ~100 live
+  // caches when it was jetsam-killed at 4080/4096MB with fex=1234MB dirty.
+  //
+  // L2Enabled is snapshotted ONCE here. Do not re-consult the config later:
+  // Dispatcher and each LookupCache would otherwise sample it independently and
+  // could disagree, which would emit an L2 lookup against an L1-only allocation.
+  //
+  // AllocationBase/AllocationSize describe what was ACTUALLY mapped, so the
+  // destructor and the clear paths stay correct in both layouts rather than
+  // operating on PagePointer/TotalCacheSize which only describe the full one.
+  bool L2Enabled;
+  uintptr_t AllocationBase;
+  size_t AllocationSize;
+
   // Start with 8k entries in L1 to give 128KB of L1 cache to each thread.
   // Max out at 1 million entries to give each thread 16MB of L1 cache maximum.
   constexpr static size_t MIN_L1_ENTRIES = 8 * 1024;        // Must be a power of 2
+#ifdef FEX_IOS_HOST
+  /* iOS-Madeira ml363: cap the dynamic-L1 growth ceiling at 128K entries (2MB)
+   * instead of 1M (16MB). A hot thread's L1 inserts hash-scatter across the
+   * whole array, so a few thousand cached blocks dirty nearly every 16KB page
+   * of whatever the ceiling allows — ml362 [phys-map] measured ~29MB dirty
+   * per thread cache with ~40 guest threads ≈ 1GB against the 4096MB jetsam
+   * limit, even with construction memsets removed (zero-scrub stale=0 on all
+   * 42 threads). 2MB bounds that at ~80MB fleet-wide; hot threads fall back
+   * to L2 more often (hit rate was 77% at the 8K MINIMUM, so the ceiling cut
+   * is expected to cost little). Also shrinks each per-thread allocation by
+   * 14MB ([TI-IC] lookupcache-alloc size drops 0x6000000 → 0x5200000, which
+   * doubles as the deploy marker). */
+  constexpr static size_t MAX_L1_ENTRIES = 128 * 1024; // Must be a power of 2
+#else
   constexpr static size_t MAX_L1_ENTRIES = 1 * 1024 * 1024; // Must be a power of 2
+#endif
 
+#ifdef FEX_IOS_HOST
+  /* iOS-Madeira: halve the per-thread block-backing arena — it's committed
+   * upfront on iOS (see LookupCache.cpp) and 128MB × ~19 threads was OOM-ing
+   * the process. 64MB still backs 1024 guest code pages per thread; on
+   * overflow AllocateBackingForPage returns 0 → clean ClearCodeCache.
+   *
+   * ml387: halved again 64→32MB — VA, not footprint, is now the wall: the
+   * guest band hit 38MB free with ~50 live lookupcaches at 82MB each
+   * (0x5200000). 32MB still backs 512 guest code pages per thread; overflow
+   * remains a clean ClearCodeCache. New [TI-IC] lookupcache-alloc marker:
+   * 0x3200000. */
+  constexpr static size_t CODE_SIZE = 32 * 1024 * 1024;
+#else
   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
+#endif
   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
   constexpr static size_t MAX_L1_SIZE = MAX_L1_ENTRIES * sizeof(LookupCacheEntry);
 

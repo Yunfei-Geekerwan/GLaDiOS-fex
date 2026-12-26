@@ -18,6 +18,10 @@ $end_info$
 #include <FEXCore/fextl/map.h>
 
 #include <cstdint>
+#ifdef FEX_IOS_HOST
+#include <atomic>
+#include <mutex>
+#endif
 #include <span>
 
 namespace FEXCore::CPU {
@@ -44,6 +48,12 @@ namespace CodeSerialize {
 struct GuestToHostMap;
 
 namespace CPU {
+#ifdef FEX_IOS_HOST
+  // ml460 (#75): monotonically increasing CodeBuffer generation number,
+  // bumped on every AllocateNew. Drives the deferred pool-tail sweep.
+  uint64_t IosCodeBufferGeneration();
+#endif
+
   class CPUBackend {
   public:
 
@@ -115,7 +125,7 @@ namespace CPU {
      * @return Information about the compiled code block.
      */
     [[nodiscard]]
-    virtual CompiledCode CompileCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
+    virtual CompiledCode EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
                                      FEXCore::Core::DebugData* DebugData, bool CheckTF) = 0;
 
     virtual CompiledCode LoadCachedCode(std::span<const uint8_t> HostBytes) {
@@ -137,6 +147,47 @@ namespace CPU {
     // The returned reference should be kept alive carefully to avoid early deletion of resources.
     [[nodiscard]]
     fextl::shared_ptr<CodeBuffer> CheckCodeBufferUpdate();
+
+#ifdef FEX_IOS_HOST
+    /* iOS-Madeira ml460 (#75 pool exhaustion): CurrentCodeBuffer pins a whole
+     * generation for as long as this thread holds the ref, and the ONLY
+     * release sites are compile-path self-migrations — so a thread parked in
+     * a wine wait pins its generation for the entire park (ml459 census: 13
+     * 16MB generations live, 0 free, 208MB of a 896MB pool, while steady
+     * state needs ~2). The sweeper (Module.cpp IosMaybeSweepCodeBuffers)
+     * remote-migrates parked threads. Concurrency: the asm-side Dekker gate
+     * (IosCodeBufferSweepGate vs InSimulation) keeps the OWNER out of
+     * emitted-code use of L1/callret during a sweep; this per-thread spin
+     * lock serializes every C++ toucher of CurrentCodeBuffer /
+     * SignalHandlerCodeBuffers (self compile paths, exception-path queries,
+     * the sweeper). Lock order where nested: LookupCache write lock, THEN
+     * IosMigrateLock. LatestMutex is never held around either. */
+    mutable std::atomic<uint64_t> IosMigrateLock {0};   /* ml1035: holds the owner's TEB|1 */
+    // Returns 1 = migrated, 0 = nothing to do, -1 = skipped (signal frames
+    // in flight), -2 = raced out. Caller must have established via the sweep
+    // gate that this thread is outside emitted code (InSimulation == 0).
+    // BCD, 2026-12-17: emitted-code tracking does not cover native
+    // compilation, which uses the same generation and lookup cache.
+    class IosCompileScope {
+    public:
+      explicit IosCompileScope(CPUBackend& Backend);
+      ~IosCompileScope();
+      IosCompileScope(const IosCompileScope&) = delete;
+      IosCompileScope& operator=(const IosCompileScope&) = delete;
+
+    private:
+      CPUBackend& Backend;
+    };
+    int IosRemoteMigrateStale(const fextl::shared_ptr<CodeBuffer>& LatestBuf);
+    SharedCodeBufferManager& GetCodeBufferManager() {
+      return SharedCodeBuffers;
+    }
+#endif
+
+  private:
+#ifdef FEX_IOS_HOST
+    std::atomic<uint32_t> IosCompileDepth {};
+#endif
 
   protected:
     // Max spill slot size in bytes. We need at most 32 bytes

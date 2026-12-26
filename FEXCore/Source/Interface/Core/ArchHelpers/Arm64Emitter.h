@@ -86,7 +86,94 @@ constexpr size_t CPU_AREA_IN_SYSCALL_CALLBACK_OFFSET = 0x1;
 constexpr size_t CPU_AREA_EMULATOR_STACK_BASE_OFFSET = 0x8;
 constexpr size_t CPU_AREA_EMULATOR_DATA_OFFSET = 0x30;
 
+#ifdef FEX_IOS_HOST
+// iOS clobbers x18 on context switches, so any `[x18, OFFSET]` read can SEGV
+// if the OS preempts between a refresh and the read. The Wine ntdll-unix port
+// stores the TEB in pthread TSD slot 275 (offset 0x898 from TPIDRRO_EL0 & ~7);
+// TPIDRRO_EL0 IS preserved by iOS across context switches. Use this as the
+// canonical TEB-pointer source and emit a 3-instruction read at every site
+// that would otherwise touch x18.
+//
+// The slot is NOT a compile-time constant. It is whichever raw TSD slot backs
+// the pthread key wine's ntdll-unix creates for the TEB, which varies by device
+// and by what has already allocated keys. We used to hardcode slot 275
+// (0x898); that is a dynamic key we never owned, and on an M4 iPad its real
+// owner -- something in the Metal stack, brought up by the first nextDrawable
+// -- reclaimed it and reset it to NULL, after which every one of these reads
+// produced TEB=0 and the process died dereferencing TEB->PEB.
+//
+// Wine discovers the offset at process init and publishes it as the ntdll data
+// export `ios_teb_tsd_offset`; ARM64EC/Module.cpp imports it into this variable
+// before any code is emitted. It is zero until then, and emitting a read
+// against zero is a bug, not a fallback -- see the check at its import site.
+extern "C" uint32_t IosTebTsdOffset;
+
+// Keeps the host return-address predictor balanced across guest calls into ARM64EC code. The indirect
+// CALL path reaches such a callee through the dispatcher with BLR (an ARM64EC target never hits L1),
+// while the callee's return re-entered the JIT through the loop top with BR, so every such call left an
+// entry behind that later guest RETs were predicted from. When set, the direct CALL path leaves with BLR
+// as well and EnterEC enters an L1 hit with RET: each call pushes one entry and its return pops it.
+// Set by the frontend before the dispatcher is emitted; 0 keeps BR and the loop-top re-entry.
+extern "C" uint32_t IosEcReturnWithRet;
+#endif
+
 constexpr uint64_t EC_CODE_BITMAP_MAX_ADDRESS = 1ULL << 47;
+#endif
+
+// Guest window registers. Reserved only in 32-bit mode and only when a non-zero GUEST32BASE is
+// configured (ContextImpl::Config.GuestBase, FEX_GUEST_WINDOW builds). Otherwise they stay in the
+// 32-bit dynamic register pool (x32::RA) and nothing changes.
+//
+// REG_GUEST_BASE holds the host address of guest address 0 for the lifetime of a JIT entry.
+// REG_GUEST_ADDR_TMP receives `REG_GUEST_BASE + zext32(EA)` just before a guest memory access (see
+// Arm64JITCore::GetGuestMemReg). It is never register allocated, so no emitter site has to reason
+// about collisions with TMP1-TMP4 or a live IR value.
+//
+// Both come from the tail of x32::RA:
+//  - x19 and x24 are AAPCS64 callee-saved, so they survive every host call the JIT makes (including
+//    `preserve_all` calls) and need no spill/fill around calls.
+//  - Neither is in x32::RA's pair-allocatable prefix (x32::RAPairs == 10), so pairing is undisturbed.
+//  - Neither is in x32::NotPreserved_Dynamic.
+// x18 is the platform register on both Windows and iOS and cannot be used.
+constexpr auto REG_GUEST_BASE = ARMEmitter::XReg::x19;
+constexpr auto REG_GUEST_ADDR_TMP = ARMEmitter::XReg::x24;
+
+// On the iOS WOW64 module the call-ret shadow stack is not used at all.
+//
+// The stack is a pure return-address predictor: a CALL pushes {guest_ret_rip, host_label} and a RET
+// pops it and branches to the host label when the guest half matches. Upstream bounds an unbalanced
+// stack (SEH unwinds, longjmp and C++ throws skip guest RETs) with PAGE_NOACCESS guard pages, but
+// Wine on iOS does not enforce PAGE_NOACCESS, so the pointer walks out of its allocation; on the
+// WOW64 module it ran ~20 MB below its base, through the thread's CpuStateFrame, and the JIT then
+// branched to a guest address loaded from the overwritten fallback-handler table. The RET-side
+// consumer (the `cbz` shortcut in BranchOps.cpp) is already compiled out on iOS, so the pushes and
+// pops only maintain a structure nothing reads.
+//
+// Scoped to `FEX_IOS_HOST && !ARCHITECTURE_arm64ec`: the ARM64EC module keeps its sequence byte for
+// byte, and every non-iOS build keeps the shadow stack. What remains is the lone `adr` at a linked
+// CALL, the known-call marker Arm64JITCore::ExitFunctionLink reads to relink the callsite as `bl`.
+#if defined(FEX_IOS_HOST) && !defined(ARCHITECTURE_arm64ec)
+#define FEX_CALLRET_STACK_UNUSED 1
+#endif
+
+// The iOS ARM64EC module does not read the shadow stack either: the RET-side shortcut is compiled out
+// on iOS and EnterEC branches straight to the loop top instead of popping it. Its pushes and pops only
+// maintain a structure nothing reads, so the frontend may elide them before the dispatcher is emitted
+// (IosCallRetStackElided != 0 selects the FEX_CALLRET_STACK_UNUSED sequence at emission time; 0 keeps
+// the shadow stack byte for byte).
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+extern "C" uint32_t IosCallRetStackElided;
+inline bool CallRetStackUsed() {
+  return IosCallRetStackElided == 0;
+}
+#elif defined(FEX_CALLRET_STACK_UNUSED)
+constexpr bool CallRetStackUsed() {
+  return false;
+}
+#else
+constexpr bool CallRetStackUsed() {
+  return true;
+}
 #endif
 
 // Will force one single instruction block to be generated first if set when entering the JIT filling SRA.
@@ -121,6 +208,18 @@ public:
 
 protected:
   FEXCore::Context::ContextImpl* EmitterCTX;
+
+  // Host address of guest address 0, or 0 for the usual identity mapping. Mirrors
+  // ContextImpl::Config.GuestBase and is only ever non-zero in 32-bit mode. A constant 0 in builds
+  // without FEX_GUEST_WINDOW, where every `if (GuestBase)` path compiles away.
+#ifdef FEX_GUEST_WINDOW
+  uint64_t GuestBase {};
+
+  // Emits the load of REG_GUEST_BASE. No-op unless a guest window is configured.
+  void LoadGuestBaseReg();
+#else
+  static constexpr uint64_t GuestBase = 0;
+#endif
 
   std::span<const ARMEmitter::Register> StaticRegisters {};
   std::span<const ARMEmitter::Register> GeneralRegisters {};
@@ -234,6 +333,8 @@ protected:
   }
 
   void Align16B();
+
+  ARMEmitter::Register GetX86GPRMapping(FEXCore::X86State::X86Reg Reg);
 
 #ifdef VIXL_SIMULATOR
   // Generates a vixl simulator runtime call.

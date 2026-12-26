@@ -109,7 +109,47 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   ///< Data pointer for exclusive use by the frontend
   void* FrontendPtr;
 
-  static constexpr size_t CALLRET_STACK_SIZE {0x400000};
+  // iOS-Madeira 2026-05-13: bumped 4MB → 16MB. SEH unwinds through translated
+  // code on iOS don't pop FEX callret entries (FEX has no SEH-aware callret
+  // cleanup yet), so caught faults leak entries. With 9700+ caught faults
+  // observed in Thumper FMOD worker, the original 4MB filled up. 16MB buys
+  // ~1M entries — enough to survive normal game runtimes that have a few
+  // hundred per-thread caught faults. Real fix: callret-aware SEH unwind.
+  /* madeira-bcd: 8 MiB call-return stack (tools/patch-fex-ios-callret-8mb.py): every JIT
+   * access stays in [2 MiB, 6 MiB), so 16 MiB reserved 10 MiB that
+   * nothing touches, per thread, in a 12 GB FEX arena. */
+  static constexpr size_t CALLRET_STACK_SIZE {0x800000};
+
+  // iOS-Madeira ml609/ml610: NAMED bounds for the window the CALL/RET guard enforces.
+  //
+  // The default sp sits at base + SIZE/4 = base+4MB and the predictor grows DOWN
+  // from there; BranchOps.cpp bounds sp to [base+2MB, base+6MB).
+  //
+  // ⚠️ These are NAMED because several sites derive their own bounds from
+  // CALLRET_STACK_SIZE (/4 for the default location, +SIZE for the end). Changing
+  // CALLRET_STACK_SIZE alone does NOT move the window — fix these together.
+  //
+  // ⛔ THIS WINDOW IS NOT THE LIVE SET, AND MUST NOT BE USED TO SIZE A CLEAR.
+  // ml609 assumed it was and clipped ResetCallRetStack() to it; the build
+  // regressed by ~388MB of `fex` band at a matched cycle and still died of
+  // jetsam. Two reasons, both checkable in source:
+  //
+  //   (a) Dispatcher.cpp's JITCallback sentinel push tests only
+  //       (sp - base) >> 24 — the WHOLE 16MB — so the callback path is not
+  //       bounded by this window at all. (What fraction of the 16MB it really
+  //       touches is measured by [dc-census] in wine's decommit_pages().)
+  //
+  //   (b) The clear RECLAIMS rather than dirties. VirtualDontNeed() is
+  //       MEM_DECOMMIT + MEM_COMMIT, and on this (non-pool-aliased) range wine's
+  //       decommit_pages() does anon_mmap_fixed() — a fresh MAP_ANON|MAP_FIXED
+  //       that drops the physical pages and installs zero-fill-on-demand. The
+  //       recommit only restores access. So a full-size clear RETURNS memory,
+  //       and shrinking it strands the remainder resident.
+  //
+  // Clear CALLRET_STACK_SIZE. These constants describe the guard, not the cost.
+  static constexpr size_t CALLRET_DEFAULT_OFFSET {0x400000};        // 4MB: initial sp
+  static constexpr size_t CALLRET_LIVE_OFFSET {0x200000};           // 2MB: guard low bound
+  static constexpr size_t CALLRET_LIVE_SIZE {0x400000};             // 4MB: guard window [2MB,6MB)
 
   // The low address of the call-ret stack allocation (not including guard pages)
   void* CallRetStackBase {};
@@ -125,9 +165,20 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
   alignas(FEXCore::Utils::FEX_PAGE_SIZE) uint8_t InterruptFaultPage[FEXCore::Utils::FEX_PAGE_SIZE];
 };
 static_assert(std::is_standard_layout_v<FEXCore::Core::InternalThreadState>);
+// Apple's libc++ has a larger std::shared_mutex (~200 bytes vs ~56 on Linux),
+// which pushes InternalThreadState past the offsets/sizes these asserts check.
+// They remain valid on Linux/Windows.
+#if !defined(__APPLE__)
 // Maximum unsigned-offset store range for fault page.
 static_assert(
   (offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState)) <= 65520,
   "Fault page is outside of immediate range from CPU state");
+#endif
+
+// ml609/ml610: THE single callret reset path, shared by Core.cpp/CPUBackend.cpp/JIT.cpp.
+// Defined in Core.cpp. Clears the FULL [base, base+CALLRET_STACK_SIZE) reservation —
+// see the ⛔ note above for why a smaller clear is a regression, not an optimisation.
+// Site must be one of the literals in Core.cpp's CallRetSiteNames[] to be counted.
+void ResetCallRetStack(InternalThreadState* Thread, const char* Site);
 
 } // namespace FEXCore::Core

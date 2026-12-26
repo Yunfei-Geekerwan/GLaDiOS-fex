@@ -14,6 +14,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdint.h>
+#include <utility> // madeira-bcd x87-exact: added
+#include <FEXCore/Utils/FPState.h> // madeira-bcd x87-exact: added (X87ExactInt64)
 
 // This file adds a pass to process X87 stack instructions.
 // These instructions are marked in IR.json with `X87: true` and are generated
@@ -286,6 +288,7 @@ private:
   Ref GetOffsetTopAddressWithCache_Slow(uint8_t Offset);
   void SetTopWithCache_Slow(Ref Value);
   Ref GetX87ValidTag_Slow(uint8_t Offset);
+  std::pair<Ref, Ref> LoadExactInt_Slow(uint8_t Offset); // madeira-bcd x87-exact: added
   // Resets fields to initial values
   void Reset();
 
@@ -308,6 +311,12 @@ private:
     // Tuple is only valid if we have information about the Source of the Stack Data Node.
     // In it's valid then OpSize is the original source size and Ref is the original source node.
     std::optional<StackMemberData> Source {};
+    // madeira-bcd x87-exact: added {
+
+    // Reduced precision: the 64-bit integer (in an FPR) that a FILD m64 converted to StackDataNode,
+    // which a double may not hold exactly. Null unless pushed by PushStackFromInt64.
+    Ref Int64Source {};
+    // madeira-bcd x87-exact: added }
   };
 
   // StackData, TopCache need to be always properly set to ensure
@@ -346,6 +355,12 @@ private:
   std::array<Ref, 8> TopOffsetCache {};
   std::array<Ref, 8> TopOffsetAddressCache {};
   std::array<Ref, 8> TopValueCache {};
+  // madeira-bcd x87-exact: added {
+  // Reduced precision: exact FILD m64 integer while its source is known in this block.
+  // Both stay null with the switch off: nothing fills them, and they are read only behind it.
+  std::array<Ref, 8> TopInt64Cache {};
+  std::array<Ref, 8> TopInt64ValidCache {};
+  // madeira-bcd x87-exact: added }
   std::array<StackSlot, 8> TopValidCache {};
 
   // Are we on the slow path?
@@ -373,6 +388,8 @@ inline void X87StackOptimization::InvalidateCachedRegs() {
   TopOffsetCache.fill(nullptr);
   TopOffsetAddressCache.fill(nullptr);
   TopValueCache.fill(nullptr);
+  TopInt64Cache.fill(nullptr); // madeira-bcd x87-exact: added
+  TopInt64ValidCache.fill(nullptr); // madeira-bcd x87-exact: added
   TopValidCache.fill(StackSlot::UNUSED);
 }
 
@@ -456,6 +473,10 @@ inline Ref X87StackOptimization::GetFTW() {
 
 inline void X87StackOptimization::SetX87ValidTag(uint8_t Offset, bool Valid) {
   TopValidCache[Offset] = Valid ? StackSlot::VALID : StackSlot::INVALID;
+  if (FPState::X87ExactInt64() && !Valid) { // madeira-bcd x87-exact: on
+    TopInt64Cache[Offset] = nullptr;
+    TopInt64ValidCache[Offset] = nullptr;
+  } // madeira-bcd x87-exact: end
   FlushValidPending = true;
 }
 
@@ -468,17 +489,43 @@ inline Ref X87StackOptimization::GetX87ValidTag_Slow(uint8_t Offset) {
   }
 }
 
+// madeira-bcd x87-exact: added {
+// The exact integer of the slot and whether it is the slot's value, or nothing. Called only with the switch on; it emits
+// nothing and answers nothing without it.
+inline std::pair<Ref, Ref> X87StackOptimization::LoadExactInt_Slow(uint8_t Offset) {
+  if (!ReducedPrecisionMode || !FPState::X87ExactInt64()) return {};
+  if (TopInt64Cache[Offset]) return {TopInt64Cache[Offset], TopInt64ValidCache[Offset]};
+  if (FlushValuesPending[Offset]) return {};
+  Ref Top = GetOffsetTopWithCache_Slow(Offset);
+  Ref Mask = IREmit->_LoadContextGPR(OpSize::i32Bit, offsetof(Core::CpuStateFrame, x87_exact_valid));
+  Ref Bit = IREmit->_And(OpSize::i32Bit, IREmit->_Lshr(OpSize::i32Bit, Mask, Top), GetConstant(1));
+  Ref Valid = IREmit->_And(OpSize::i32Bit, Bit, GetX87ValidTag_Slow(Offset));
+  Ref Address = GetOffsetTopAddressWithCache_Slow(Offset);
+  Ref Exact = IREmit->_LoadMemHostFPR(OpSize::i64Bit, Address,
+                                      IREmit->_InlineConstant(offsetof(Core::CpuStateFrame, x87_exact_int)),
+                                      OpSize::i64Bit, MemOffsetType::SXTX, 1);
+  TopInt64Cache[Offset] = Exact;
+  TopInt64ValidCache[Offset] = Valid;
+  return {Exact, Valid};
+}
+
+// madeira-bcd x87-exact: added }
 inline Ref X87StackOptimization::LoadStackValueAtOffset_Slow(uint8_t Offset) {
   OrderedNode* TopOffsetAddress = GetOffsetTopAddressWithCache_Slow(Offset);
   auto Size = ReducedPrecisionMode ? OpSize::i64Bit : OpSize::i128Bit;
   if (!TopValueCache[Offset]) {
-    TopValueCache[Offset] = IREmit->_LoadMemFPR(Size, TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size, MemOffsetType::SXTX, 1);
+    // TopOffsetAddress is `STATE + index * 16` from _FormContextAddress: a host pointer, so it takes
+    // the host-addressed form (identical to _LoadMemFPR unless a guest window is supported).
+    TopValueCache[Offset] =
+      IREmit->_LoadMemHostFPR(Size, TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size, MemOffsetType::SXTX, 1);
   }
   return TopValueCache[Offset];
 }
 
 inline void X87StackOptimization::StoreStackValueAtOffset_Slow(Ref Value, uint8_t Offset, bool SetValid) {
   TopValueCache[Offset] = Value;
+  TopInt64Cache[Offset] = nullptr; // madeira-bcd x87-exact: added
+  TopInt64ValidCache[Offset] = nullptr; // madeira-bcd x87-exact: added
   FlushValuesPending[Offset] = true;
   // mark it valid
   // In some cases we might already know it has been previously set as valid so we don't need to do it again
@@ -590,6 +637,8 @@ inline void X87StackOptimization::UpdateTopForPop_Slow(bool InvalidateTag) {
   PopContainer(TopValueCache);
   PopContainer(FlushValuesPending);
   PopContainer(TopValidCache);
+  PopContainer(TopInt64Cache); // madeira-bcd x87-exact: added
+  PopContainer(TopInt64ValidCache); // madeira-bcd x87-exact: added
   FlushTopPending = true;
 }
 
@@ -606,6 +655,8 @@ inline void X87StackOptimization::UpdateTopForPush_Slow() {
   PushContainer(TopValueCache);
   PushContainer(FlushValuesPending);
   PushContainer(TopValidCache);
+  PushContainer(TopInt64Cache); // madeira-bcd x87-exact: added
+  PushContainer(TopInt64ValidCache); // madeira-bcd x87-exact: added
   FlushTopPending = true;
 }
 
@@ -616,15 +667,35 @@ void X87StackOptimization::FlushCachedRegs() {
   }
 
   auto Size = ReducedPrecisionMode ? OpSize::i64Bit : OpSize::i128Bit;
+  Ref ExactMask {}; // madeira-bcd x87-exact: added
   for (size_t i = 0; i < FlushValuesPending.size(); i++) {
     if (FlushValuesPending[i]) {
       OrderedNode* TopOffsetAddress = GetOffsetTopAddressWithCache_Slow(i);
-      IREmit->_StoreMemFPR(Size, TopValueCache[i], TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size, MemOffsetType::SXTX, 1);
+      // Host-addressed, see LoadStackValueAtOffset_Slow.
+      IREmit->_StoreMemHostFPR(Size, TopValueCache[i], TopOffsetAddress, IREmit->_InlineConstant(MMBaseOffset()), Size,
+                               MemOffsetType::SXTX, 1);
+      if (FPState::X87ExactInt64() && ReducedPrecisionMode) { // madeira-bcd x87-exact: on
+        if (!ExactMask) {
+          ExactMask = IREmit->_LoadContextGPR(OpSize::i32Bit, offsetof(Core::CpuStateFrame, x87_exact_valid));
+        }
+        Ref Bit = IREmit->_Lshl(OpSize::i32Bit, GetConstant(1), GetOffsetTopWithCache_Slow(i));
+        ExactMask = IREmit->_Andn(OpSize::i32Bit, ExactMask, Bit);
+        if (TopInt64Cache[i]) {
+          IREmit->_StoreMemHostFPR(OpSize::i64Bit, TopInt64Cache[i], TopOffsetAddress,
+                                   IREmit->_InlineConstant(offsetof(Core::CpuStateFrame, x87_exact_int)), OpSize::i64Bit,
+                                   MemOffsetType::SXTX, 1);
+          Ref ValidBit = IREmit->_Lshl(OpSize::i32Bit, TopInt64ValidCache[i], GetOffsetTopWithCache_Slow(i));
+          ExactMask = IREmit->_Or(OpSize::i32Bit, ExactMask, ValidBit);
+        }
+      } // madeira-bcd x87-exact: end
       // store
       FlushValuesPending[i] = false;
     }
   }
 
+  if (FPState::X87ExactInt64() && ExactMask) { // madeira-bcd x87-exact: on
+    IREmit->_StoreContextGPR(OpSize::i32Bit, ExactMask, offsetof(Core::CpuStateFrame, x87_exact_valid));
+  } // madeira-bcd x87-exact: end
   if (FlushValidPending) {
     uint8_t ValidMask = 0;
     uint8_t InvalidMask = 0;
@@ -705,6 +776,10 @@ Ref X87StackOptimization::SynchronizeStackValues() {
 
     if (Valid == StackSlot::VALID) {
       StoreStackValueAtOffset_Slow(StackMember.StackDataNode, i, false);
+      if (FPState::X87ExactInt64()) { // madeira-bcd x87-exact: on
+        TopInt64Cache[i] = StackMember.Int64Source;
+        TopInt64ValidCache[i] = StackMember.Int64Source ? GetConstant(1) : nullptr;
+      } // madeira-bcd x87-exact: end
     }
   }
   { // Set valid tags
@@ -926,6 +1001,8 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         } else { // invalidate all
           if (SlowPath) {
             TopValidCache.fill(StackSlot::INVALID);
+            TopInt64Cache.fill(nullptr); // madeira-bcd x87-exact: added
+            TopInt64ValidCache.fill(nullptr); // madeira-bcd x87-exact: added
             FlushValidPending = true;
           } else {
             for (size_t i = 0; i < StackData.size; i++) {
@@ -955,6 +1032,26 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         break;
       }
 
+      // madeira-bcd x87-exact: added {
+      // FILDF64 emits this operation only with the switch on.
+      case OP_PUSHSTACKFROMINT64: {
+        const auto* Op = IROp->C<IROp_PushStackFromInt64>();
+        auto* SourceNode = CurrentIR.GetNode(Op->X80Src);
+
+        if (SlowPath) {
+          UpdateTopForPush_Slow();
+          StoreStackValueAtOffset_Slow(SourceNode);
+          TopInt64Cache[0] = CurrentIR.GetNode(Op->Int64Value);
+          TopInt64ValidCache[0] = GetConstant(1);
+        } else {
+          StackMemberInfo Member {SourceNode};
+          Member.Int64Source = CurrentIR.GetNode(Op->Int64Value);
+          StackData.push(Member);
+        }
+        break;
+      }
+
+      // madeira-bcd x87-exact: added }
       case OP_COPYPUSHSTACK: {
         const auto* Op = IROp->C<IROp_CopyPushStack>();
         auto Offset = Op->StackLocation;
@@ -962,8 +1059,11 @@ void X87StackOptimization::Run(IREmitter* Emit) {
 
         if (SlowPath) {
           Ref St0 = LoadStackValueAtOffset_Slow(Offset);
+          auto [Exact, Valid] = LoadExactInt_Slow(Offset); // madeira-bcd x87-exact: added (nothing, and nothing emitted, with the switch off)
           UpdateTopForPush_Slow();
           StoreStackValueAtOffset_Slow(St0);
+          TopInt64Cache[0] = Exact; // madeira-bcd x87-exact: added
+          TopInt64ValidCache[0] = Valid; // madeira-bcd x87-exact: added
         } else {
           StackData.push(*Value);
         }
@@ -979,6 +1079,33 @@ void X87StackOptimization::Run(IREmitter* Emit) {
         break;
       }
 
+      // madeira-bcd x87-exact: added {
+      // FISTF64 emits this operation only with the switch on.
+      case OP_READSTACKINT64: {
+        // FIST m64 of the top. While the top is the unchanged value of a FILD m64 (moved only by
+        // FXCH, FLD ST(i) or FST ST(i)), store the loaded integer rather than the rounded double.
+        const auto* Op = IROp->C<IROp_ReadStackInt64>();
+        Ref Result = CurrentIR.GetNode(Op->Converted);
+        if (!SlowPath) {
+          const auto& [Valid, StackMember] = StackData.top(0);
+          if (Valid == StackSlot::VALID && StackMember.Int64Source) {
+            Result = StackMember.Int64Source;
+          }
+        } else {
+          auto [Exact, Valid] = LoadExactInt_Slow(0);
+          if (Exact) {
+            Ref ExactGPR = IREmit->_VExtractToGPR(OpSize::i64Bit, OpSize::i64Bit, Exact, 0);
+            Ref Converted = IREmit->_VExtractToGPR(OpSize::i64Bit, OpSize::i64Bit, Result, 0);
+            Ref Selected = IREmit->_Select(OpSize::i64Bit, OpSize::i32Bit, CondClass::NEQ, Valid, GetConstant(0), ExactGPR, Converted);
+            Result = IREmit->_VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Selected);
+          }
+        }
+
+        IREmit->ReplaceUsesWithAfter(CodeNode, Result, CodeNode);
+        break;
+      }
+
+      // madeira-bcd x87-exact: added }
       case OP_STACKVALIDTAG: {
         // Returns 0 if value is valid and 1 otherwise.
         const auto* Op = IROp->C<IROp_StackValidTag>();
@@ -1043,11 +1170,19 @@ void X87StackOptimization::Run(IREmitter* Emit) {
 
         auto Value = MigrateToSlowPath_IfInvalid();
 
-        // Need to store st0 to stack location - basically a copy.
-        if (SlowPath) {
-          StoreStackValueAtOffset_Slow(LoadStackValueAtOffset_Slow(), Offset);
-        } else {
-          StackData.setTop(*Value, Offset);
+          // Need to store st0 to stack location - basically a copy.
+          if (SlowPath) {
+            if (FPState::X87ExactInt64()) { // madeira-bcd x87-exact: on
+              Ref Value = LoadStackValueAtOffset_Slow();
+              auto [Exact, Valid] = LoadExactInt_Slow(0);
+              StoreStackValueAtOffset_Slow(Value, Offset);
+              TopInt64Cache[Offset] = Exact;
+              TopInt64ValidCache[Offset] = Valid;
+            } else { // madeira-bcd x87-exact: off
+              StoreStackValueAtOffset_Slow(LoadStackValueAtOffset_Slow(), Offset);
+            } // madeira-bcd x87-exact: end
+          } else {
+            StackData.setTop(*Value, Offset);
         }
         break;
       }
@@ -1072,8 +1207,14 @@ void X87StackOptimization::Run(IREmitter* Emit) {
           // Slow path: do actual memory operations
           Ref ValueTop = LoadStackValue();
           Ref ValueOffset = LoadStackValue(Offset);
+          auto [ExactTop, ValidTop] = LoadExactInt_Slow(0); // madeira-bcd x87-exact: added (nothing, and nothing emitted, with the switch off)
+          auto [ExactOffset, ValidOffset] = LoadExactInt_Slow(Offset); // madeira-bcd x87-exact: added
           StoreStackValue(ValueOffset, 0, true);
           StoreStackValue(ValueTop, Offset, true);
+          TopInt64Cache[0] = ExactOffset; // madeira-bcd x87-exact: added
+          TopInt64ValidCache[0] = ValidOffset; // madeira-bcd x87-exact: added
+          TopInt64Cache[Offset] = ExactTop; // madeira-bcd x87-exact: added
+          TopInt64ValidCache[Offset] = ValidTop; // madeira-bcd x87-exact: added
         } else {
           // Fast path: swap complete StackMemberInfo preserving Source metadata
           StackData.setTop(StackMemberOffset, 0);

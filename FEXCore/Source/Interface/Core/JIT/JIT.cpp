@@ -11,6 +11,35 @@ desc: Main glue logic of the arm64 splatter backend
 $end_info$
 */
 
+#ifdef __APPLE__
+#include <libkern/OSCacheControl.h>
+#endif
+
+#if defined(FEX_IOS_HOST) && !defined(__APPLE__)
+// iOS-Madeira 2026-07-06: cross-modifying code flushes MUST go through the
+// kernel (NtFlushInstructionCache → __clear_cache → sys_icache_invalidate),
+// which IPIs every core so remote PEs take the required context
+// synchronization. The old inline dc/ic asm only broadcast the cache
+// maintenance — a core already executing near the target kept stale
+// icache lines (prefill NOPs) and slid into block-tail data: every
+// Thumper-desktop ILL pc was exactly 64-byte cache-line aligned.
+extern "C" long NtFlushInstructionCache(void* Handle, const void* Addr, unsigned long long Size);
+// madeira-bcd (2026-11-02, FEX cache measurement; log only): flush counters, printed by Core.cpp's [CB_COST].
+#include <cstdint>
+namespace FEXCore::MadeiraCbCost {
+extern volatile uint64_t PublishFlushTicks;
+extern volatile uint64_t PublishFlushCalls;
+extern volatile uint64_t LinkFlushCalls;
+} // namespace FEXCore::MadeiraCbCost
+namespace {
+inline void IOSFlushOneInstr(void* RWAddr, void* RXAddr) {
+  (void)RWAddr; // dcache clean by RX VA reaches the same physical lines (PIPT)
+  __sync_add_and_fetch(&FEXCore::MadeiraCbCost::LinkFlushCalls, 1);
+  NtFlushInstructionCache(reinterpret_cast<void*>(~0ull), RXAddr, 4);
+}
+}  // namespace
+#endif
+
 #include "Interface/Context/Context.h"
 #include "Interface/Core/LookupCache.h"
 #include "Interface/Core/Dispatcher/Dispatcher.h"
@@ -18,6 +47,7 @@ $end_info$
 #include "Interface/Core/JIT/DebugData.h"
 #include "Interface/Core/JIT/JITClass.h"
 #include "Interface/IR/Passes/RegisterAllocationPass.h"
+#include <FEXCore/Utils/DualMap.h>
 
 #include "Utils/MemberFunctionToPointer.h"
 #include "Utils/variable_length_integer.h"
@@ -46,34 +76,9 @@ $end_info$
 #endif
 
 namespace {
-struct DivRem {
-  uint64_t Quotient;
-  uint64_t Remainder;
-};
-
-static struct DivRem LUDIV(uint64_t SrcHigh, uint64_t SrcLow, uint64_t Divisor) {
-  __uint128_t Source = (static_cast<__uint128_t>(SrcHigh) << 64) | SrcLow;
-
-  return {
-    .Quotient = (uint64_t)(Source / Divisor),
-    .Remainder = (uint64_t)(Source % Divisor),
-  };
-}
-
-static struct DivRem
-LDIV(uint64_t SrcHigh, uint64_t SrcLow, int64_t Divisor) {
-  __int128_t Source = (static_cast<__uint128_t>(SrcHigh) << 64) | SrcLow;
-
-  return {
-    .Quotient = (uint64_t)(Source / Divisor),
-    .Remainder = (uint64_t)(Source % Divisor),
-  };
-}
-
 #ifndef _WIN32
 
-static std::optional<uint64_t>
-RDRANDFallback(uint64_t Reseed) {
+static std::optional<uint64_t> RDRANDFallback(uint64_t Reseed) {
   uint64_t Value {};
   FHU::Syscalls::getrandom(&Value, sizeof(Value), 0);
   return Value;
@@ -87,8 +92,7 @@ RDRANDFallback(uint64_t Reseed) {
 
 // Reference implementation by Sebastiano Vigna, public domain (CC0)
 // https://prng.di.unimi.it/splitmix64.c
-static std::atomic<uint64_t>
-  RNGState {static_cast<uint64_t>(__builtin_readcyclecounter())};
+static std::atomic<uint64_t> RNGState {static_cast<uint64_t>(__builtin_readcyclecounter())};
 
 static std::optional<uint64_t> RDRANDFallback(uint64_t Reseed) {
   const uint64_t State = RNGState.load(std::memory_order_relaxed) + 0x9E3779B97F4A7C15ULL;
@@ -546,8 +550,17 @@ static void DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record, 
     BranchEmit.b(BranchOffset);
   }
 
-  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
+  std::atomic_ref<uint32_t>(*FEXCore::DualMap::WriteAddr(reinterpret_cast<uint32_t*>(CallerAddress))).store(BranchInst, std::memory_order::relaxed);
+#ifdef __APPLE__
+  __builtin___clear_cache(reinterpret_cast<char*>(FEXCore::DualMap::WriteAddr(reinterpret_cast<uint8_t*>(CallerAddress))),
+                          reinterpret_cast<char*>(FEXCore::DualMap::WriteAddr(reinterpret_cast<uint8_t*>(CallerAddress))) + 4);
+  sys_icache_invalidate(reinterpret_cast<void*>(CallerAddress), 4);
+#elif defined(FEX_IOS_HOST)
+  IOSFlushOneInstr(FEXCore::DualMap::WriteAddr(reinterpret_cast<void*>(CallerAddress)),
+                   reinterpret_cast<void*>(CallerAddress));
+#else
   ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
+#endif
 }
 
 static void IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record) {
@@ -557,8 +570,17 @@ static void IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record
   // Restore branch +2 instructions to jump to the linker block
   BranchEmit.b(0x2);
 
-  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(BranchInst, std::memory_order::relaxed);
+  std::atomic_ref<uint32_t>(*FEXCore::DualMap::WriteAddr(reinterpret_cast<uint32_t*>(JumpThunkStartAddress))).store(BranchInst, std::memory_order::relaxed);
+#ifdef __APPLE__
+  __builtin___clear_cache(reinterpret_cast<char*>(FEXCore::DualMap::WriteAddr(reinterpret_cast<uint8_t*>(JumpThunkStartAddress))),
+                          reinterpret_cast<char*>(FEXCore::DualMap::WriteAddr(reinterpret_cast<uint8_t*>(JumpThunkStartAddress))) + 4);
+  sys_icache_invalidate(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
+#elif defined(FEX_IOS_HOST)
+  IOSFlushOneInstr(FEXCore::DualMap::WriteAddr(reinterpret_cast<void*>(JumpThunkStartAddress)),
+                   reinterpret_cast<void*>(JumpThunkStartAddress));
+#else
   ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
+#endif
 
   // No need to reset HostCode here as the exit linker pointer is stored separately, and if the block is relinked it will be updated.
 }
@@ -574,6 +596,21 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     Frame->State.rip = GuestRip;
     return Frame->Pointers.DispatcherLoopTop;
   } else {
+#ifdef FEX_IOS_HOST
+    /* iOS-Madeira ml455 (#74 delivery-under-locks): guest SEH delivery running
+     * while an interrupted frame on this thread holds emission locks.  Both
+     * FindBlock and the link patch below take locks that frame may own —
+     * bounce to the dispatcher loop instead, which compiles unpublished
+     * (Core.cpp) with no linking at all. */
+    if (FEXCore::Utils::WritePriorityMutex::IosEmissionLocksHeldBySelf()) {
+      static std::atomic<int> UnpubLinkLogCount {0};
+      if (UnpubLinkLogCount.fetch_add(1, std::memory_order_relaxed) < 20) {
+        LogMan::Msg::EFmt("[fexlock] UNPUB-LINK bounce rip=0x{:x} rev=ml455", GuestRip);
+      }
+      Frame->State.rip = GuestRip;
+      return Frame->Pointers.DispatcherLoopTop;
+    }
+#endif
     {
       // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
       auto lk_inval =
@@ -590,14 +627,32 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
     }
   }
 
+  /* iOS-Madeira diag: companion to [fex-entry] in Core.cpp — scream when the
+   * link target the blocks will be patched to jump at starts with the NOP
+   * prefill or decodes as block-tail data (upper 16 bits all zero — no real
+   * ARM64 instruction looks like that). */
+  if (HostCode) {
+    uint32_t FirstInsn = *reinterpret_cast<uint32_t*>(HostCode);
+    if (FirstInsn == 0xd503201fu || (FirstInsn >> 16) == 0) {
+      LogMan::Msg::EFmt("[fex-link] SUSPICIOUS resolved target: rip=0x{:x} host=0x{:x} first_insn=0x{:08x}",
+                        GuestRip, HostCode, FirstInsn);
+    }
+  }
+
   // See ExitFunction in BranchOps.cpp for an assembly level view of the handled cases.
   uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
   uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
   auto BranchOffset = HostCode / 4 - CallerAddress / 4;
 
+  // The known-call marker is the `adr TMP1, <l_CallReturn>` a linked CALL emits before its branch.
+  // Without the shadow-stack push (CallRetStackUsed() false) it sits one instruction closer to the
+  // callsite and its immediate is 4 bytes smaller; both values follow the same switch as the
+  // emission in BranchOps.cpp.
+  const uint32_t KnownCallMarkerImm = CallRetStackUsed() ? 0xC : 0x8;
+  const uintptr_t KnownCallMarkerDisp = CallRetStackUsed() ? 0x8 : 0x4;
   uint32_t ExpectedKnownCallMarkerInst = 0;
   ARMEmitter::Emitter ExpectedKnownCallMarkerEmit(reinterpret_cast<uint8_t*>(&ExpectedKnownCallMarkerInst), 4);
-  ExpectedKnownCallMarkerEmit.adr(TMP1, 0xC);
+  ExpectedKnownCallMarkerEmit.adr(TMP1, KnownCallMarkerImm);
 
   // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
   auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
@@ -607,7 +662,7 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
 
   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
   // be generated avoiding any false positives.
-  uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
+  uintptr_t KnownCallMarkerAddr = CallerAddress - KnownCallMarkerDisp;
   uint32_t KnownCallMarkerInst = *reinterpret_cast<uint32_t*>(KnownCallMarkerAddr);
   if (ARMEmitter::Emitter::IsInt26(BranchOffset)) {
     // Directly patch the callsite with the appropriate branch instruction.
@@ -624,21 +679,39 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
         GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, false); }, lk);
     }
 
-    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
+    std::atomic_ref<uint32_t>(*FEXCore::DualMap::WriteAddr(reinterpret_cast<uint32_t*>(CallerAddress))).store(BranchInst, std::memory_order::relaxed);
+#ifdef __APPLE__
+    __builtin___clear_cache(reinterpret_cast<char*>(FEXCore::DualMap::WriteAddr(reinterpret_cast<uint8_t*>(CallerAddress))),
+                            reinterpret_cast<char*>(FEXCore::DualMap::WriteAddr(reinterpret_cast<uint8_t*>(CallerAddress))) + 4);
+    sys_icache_invalidate(reinterpret_cast<void*>(CallerAddress), 4);
+#elif defined(FEX_IOS_HOST)
+    IOSFlushOneInstr(FEXCore::DualMap::WriteAddr(reinterpret_cast<void*>(CallerAddress)),
+                     reinterpret_cast<void*>(CallerAddress));
+#else
     ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
+#endif
   } else {
     // This case is common between calls and jumps as the thunk callsite can be left untouched.
-    std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
+    std::atomic_ref<uint64_t>(FEXCore::DualMap::WriteAddr(Record)->HostCode).store(HostCode, std::memory_order::seq_cst);
 #ifdef ARCHITECTURE_arm64
     // Make memory write visible to other threads reading the same location
-    asm volatile("dc cvau, %0; dsb ish" : : "r"(Record->HostCode) :);
+    asm volatile("dc cvau, %0; dsb ish" : : "r"(&FEXCore::DualMap::WriteAddr(Record)->HostCode) :);
 #endif
 
     uint32_t LdrInst = 0;
     ARMEmitter::Emitter LdrEmit(reinterpret_cast<uint8_t*>(&LdrInst), 4);
     LdrEmit.ldr(TMP1, reinterpret_cast<uint64_t>(&Record->HostCode) - JumpThunkStartAddress);
-    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(LdrInst, std::memory_order::relaxed);
+    std::atomic_ref<uint32_t>(*FEXCore::DualMap::WriteAddr(reinterpret_cast<uint32_t*>(JumpThunkStartAddress))).store(LdrInst, std::memory_order::relaxed);
+#ifdef __APPLE__
+    __builtin___clear_cache(reinterpret_cast<char*>(FEXCore::DualMap::WriteAddr(reinterpret_cast<uint8_t*>(JumpThunkStartAddress))),
+                            reinterpret_cast<char*>(FEXCore::DualMap::WriteAddr(reinterpret_cast<uint8_t*>(JumpThunkStartAddress))) + 4);
+    sys_icache_invalidate(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
+#elif defined(FEX_IOS_HOST)
+    IOSFlushOneInstr(FEXCore::DualMap::WriteAddr(reinterpret_cast<void*>(JumpThunkStartAddress)),
+                     reinterpret_cast<void*>(JumpThunkStartAddress));
+#else
     ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
+#endif
 
     Thread->LookupCache->AddBlockLink(GuestRip, Record, IndirectBlockDelinker, lk);
   }
@@ -651,13 +724,15 @@ void Arm64JITCore::Op_NoOp(const IR::IROp_Header* IROp, IR::Ref Node) {}
 Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::InternalThreadState* Thread)
   : CPUBackend(*ctx, Thread)
   , Arm64Emitter(ctx)
-  , HostSupportsSVE128 {ctx->HostFeatures.SupportsSVE128 != 0}
-  , HostSupportsSVE256 {ctx->HostFeatures.SupportsSVE256 != 0}
-  , HostSupportsAVX256 {ctx->HostFeatures.SupportsAVX && ctx->HostFeatures.SupportsSVE256}
+  , HostSupportsSVE128 {ctx->HostFeatures.SupportsSVE128()}
+  , HostSupportsSVE256 {ctx->HostFeatures.SupportsSVE256()}
+  , HostSupportsAVX256 {ctx->HostFeatures.SupportsAVX() && ctx->HostFeatures.SupportsSVE256()}
   , HostSupportsRPRES {ctx->HostFeatures.SupportsRPRES != 0}
   , HostSupportsAFP {ctx->HostFeatures.SupportsAFP != 0}
   , CTX {ctx}
   , TempCodeBufferAllocator(ctx->CPUBackendAllocator, 0) {
+
+  SetWriteOffset(FEXCore::DualMap::WriteOffset);
 
   RAPass = Thread->PassManager->GetPass<IR::RegisterAllocationPass>("RA");
 
@@ -697,14 +772,40 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
       Ptrs.SyscallHandlerFunc = PMF.GetVTableEntry(CTX->SyscallHandler);
     }
     Ptrs.ExitFunctionLink = reinterpret_cast<uintptr_t>(&Arm64JITCore::ExitFunctionLink);
-    Ptrs.LUDIV = reinterpret_cast<uint64_t>(LUDIV);
-    Ptrs.LDIV = reinterpret_cast<uint64_t>(LDIV);
     Ptrs.RDRANDFallback = reinterpret_cast<uint64_t>(RDRANDFallback);
   }
 
   CurrentCodeBuffer = SharedCodeBuffers.GetLatest();
   ThreadState->LookupCache->Shared = CurrentCodeBuffer->LookupCache.get();
 }
+
+#ifdef FEX_IOS_HOST
+#ifdef _WIN32
+extern "C" int32_t NtTerminateProcess(void* ProcessHandle, int32_t ExitStatus);
+#endif
+
+/* iOS-Madeira ml460 (#75): the ml455 bail paths return a null code pointer,
+ * which the dispatcher then executes -> c0000005 at address 0 -> guest SEH
+ * re-enters the compiler under delivery -> bails again. At pool exhaustion
+ * this looped 69,902 times in the ml459 run, burning minutes of CPU and
+ * pushing phys from 3.9 to 4.07GB before jetsam. Bails are legitimate only
+ * as a rare transient (a handful per run when delivery races a swap); a
+ * process that has bailed hundreds of times is dead and cannot deliver its
+ * own exception — end it honestly with STATUS_COMMITMENT_LIMIT. */
+static void IosCountUnpubBailOrTerminate() {
+  static std::atomic<uint32_t> BailCount {0};
+  const uint32_t Count = BailCount.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (Count == 64) {
+    LogMan::Msg::EFmt("[fexlock] UNPUB bail count reached 64 — storm forming rev=ml460");
+  }
+  if (Count >= 256) {
+    LogMan::Msg::EFmt("[fexlock] UNPUB bail count {} — terminating process (undeliverable exception at exhaustion) rev=ml460", Count);
+#ifdef _WIN32
+    NtTerminateProcess(reinterpret_cast<void*>(-1), static_cast<int32_t>(0xC000012D)); // STATUS_COMMITMENT_LIMIT
+#endif
+  }
+}
+#endif
 
 void Arm64JITCore::ClearCache() {
   // NOTE: Holding on to the reference here is required to ensure validity of the WriteLock mutex
@@ -782,14 +883,18 @@ void Arm64JITCore::EmitTFCheck() {
     .TrapNo = X86State::X86_TRAPNO_DB,
     .si_code = 2,
     .err_code = 0,
+    .FaultAddress = 0,
   };
 
   uint64_t Constant {};
-  memcpy(&Constant, &State, sizeof(State));
+  memcpy(&Constant, &State, sizeof(uint64_t));
 
-  LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Constant);
+  LoadConstant(ARMEmitter::Size::i64Bit, TMP1, static_cast<uint64_t>(Constant));
+  // Can't use stp, offset is too large.
   str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData));
-  ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGTRAP));
+  str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData) + 8);
+
+  ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SynchronousFault));
   br(TMP1);
 
   (void)Bind(&l_TFBlocked);
@@ -854,9 +959,27 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
   CodeBuffer::CodeBufferAllocation AllocatedInfo {};
   LOGMAN_THROW_A_FMT(CurrentCodeBuffer->LookupCache.get() == ThreadState->LookupCache->Shared, "INVARIANT VIOLATED: SharedLookupCache "
                                                                                                "doesn't match up!\n");
+  // An exception may interrupt a thread already holding the map lock. Never migrate or
+  // acquire that lock in the unpublished path. A suballocation itself is a bounded CAS.
+#ifdef FEX_IOS_HOST
+  if (FEXCore::Utils::WritePriorityMutex::IosUnpublishedCompileActive()) {
+    if (ThreadState->LookupCache->Shared == CurrentCodeBuffer->LookupCache.get() &&
+        SharedCodeBuffers.IsCurrent(CurrentCodeBuffer.get())) {
+      AllocatedInfo = CurrentCodeBuffer->AtomicAllocateBuffer(Size);
+    }
+    if (!AllocatedInfo.BufferAllocationOffset) {
+      IosCountUnpubBailOrTerminate();
+    }
+    return AllocatedInfo;
+  }
+#endif
   // Bring CodeBuffer up to date
   if (auto Prev = CheckCodeBufferUpdate()) {
+#ifdef FEX_IOS_HOST
+    FEXCore::Core::ResetCallRetStack(ThreadState, "jit-rollover");
+#else
     Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+#endif
     auto lk = ThreadState->LookupCache->AcquireWriteLock();
     ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
   }
@@ -876,9 +999,9 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
   return AllocatedInfo;
 }
 
-CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
+CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
                                                    FEXCore::Core::DebugData* DebugData, bool CheckTF) {
-  FEXCORE_PROFILE_SCOPED("Arm64::CompileCode");
+  FEXCORE_PROFILE_SCOPED("Arm64::EmitJITCode");
 
   const auto PrevNumAllocations = Relocations.size();
 
@@ -923,6 +1046,12 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
   const uint32_t UsableBufferRange = TempCodeBufferInfo.Size - FEXCore::Utils::FEX_PAGE_SIZE;
 
   SetBuffer(TempCodeBuffer, UsableBufferRange);
+#if defined(__APPLE__) || defined(FEX_IOS_HOST)
+  // TempCodeBuffer is regular heap memory, not dual-mapped. Disable WriteOffset
+  // so dc32/dcn writes go to the actual buffer, not buffer+WriteOffset.
+  // (FEX_IOS_HOST: same logic for ARM64EC PE build — temp buffer is heap.)
+  SetWriteOffset(0);
+#endif
 
   ThreadState->JITGuardPage = reinterpret_cast<uintptr_t>(TempCodeBuffer) + UsableBufferRange;
   ThreadState->JITGuardOverflowArgument = FEXCore::ToUnderlying(RestartOptions::Control::NeedsLargerJITSpace);
@@ -963,12 +1092,14 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
   PendingTargetLabel = nullptr;
   PendingCallReturnTargetLabel = nullptr;
 
+  // [iOS-Madeira] verbose IR block loop entry log suppressed
   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
     auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
 #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
     LOGMAN_THROW_A_FMT(BlockIROp->Header.Op == IR::OP_CODEBLOCK, "IR type failed to be a code block");
 #endif
 
+    // [iOS-Madeira] verbose per-block log suppressed — was flooding 100MB log in 20m before splash.
     auto BlockStartHostCode = GetCursorAddress<uint8_t*>();
     {
       const auto Node = IR->GetID(BlockNode);
@@ -985,6 +1116,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
 
       if (BlockIROp->EntryPoint) {
         uint64_t BlockStartRIP = Entry + BlockIROp->GuestEntryOffset;
+        // [iOS-Madeira] verbose EntryPoint log suppressed
 
         const auto IsReturnTarget = CallReturnTargets.try_emplace(Node).first;
         if (PendingTargetLabel) {
@@ -1001,6 +1133,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
 
         EmitEntryPoint(JITCodeHeaderLabel, CheckTF);
+        // [iOS-Madeira] verbose EmitEntryPoint-done log suppressed
       }
 
       if (PendingCallReturnTargetLabel) {
@@ -1013,8 +1146,12 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
       BindOrRestart(Target);
     }
 
-    for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
-      switch (IROp->Op) {
+    // [iOS-Madeira] verbose block-header-done log suppressed
+    {
+      int OpIdx = 0;
+      for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
+        // [iOS-Madeira] verbose per-op dispatch log suppressed
+        switch (IROp->Op) {
 #define REGISTER_OP(op, x) \
   case FEXCore::IR::IROps::OP_##op: Op_##x(IROp, CodeNode); break
 
@@ -1022,14 +1159,18 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
 #include <FEXCore/IR/IRDefines_Dispatch.inc>
 #undef REGISTER_OP
 
-      default: Op_Unhandled(IROp, CodeNode); break;
+        default: Op_Unhandled(IROp, CodeNode); break;
+        }
+        OpIdx++;
       }
+      // [iOS-Madeira] verbose block-done log suppressed
     }
 
     DebugData->Subblocks.push_back({static_cast<uint32_t>(BlockStartHostCode - CodeData.BlockBegin),
                                     static_cast<uint32_t>(GetCursorAddress<uint8_t*>() - BlockStartHostCode)});
   }
 
+  /* perf-silenced */ // LogMan::Msg::IFmt("[iOS] Arm64JIT: IR block loop done, emitting final branches...");
   // Make sure last branch is generated. It certainly can't be eliminated here.
   if (PendingTargetLabel) {
     if (PendingTargetLabel->Backward.Location) {
@@ -1146,6 +1287,12 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
     LOGMAN_THROW_A_FMT(CodeData.Size % 16 == 0, "Needs to be 16B aligned!");
 
     auto AllocatedInfo = AllocateCodeBufferInSharedCache(CodeData.Size);
+#ifdef FEX_IOS_HOST
+    if (!AllocatedInfo.BufferAllocationOffset) {
+      TempCodeBufferAllocator.DelayedDisownBuffer();
+      return {};
+    }
+#endif
     // NOTE: 16-byte alignment of the new cursor offset must be preserved for block linking records
     LOGMAN_THROW_A_FMT((reinterpret_cast<uintptr_t>(AllocatedInfo.BufferAllocationOffset) % 16) == 0, "Allocated buffer wasn't 16B "
                                                                                                       "aligned?");
@@ -1159,13 +1306,57 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
     CodeBegin += Delta;
     CodeData.HostCodeOffset = CodeData.BlockBegin - CurrentCodeBuffer->GetBufferBase();
 
+#if defined(FEX_IOS_HOST)
+    auto* const RXCursor = AllocatedInfo.BufferAllocationOffset;
+    auto* const RWCursor = FEXCore::DualMap::WriteAddr(RXCursor);
+    static std::atomic<unsigned> MapLogs {};
+    if (MapLogs.load(std::memory_order_relaxed) < 2 && MapLogs.fetch_add(1, std::memory_order_relaxed) < 2) {
+      LogMan::Msg::EFmt("[DUAL_MAP_SANITY] RXCursor=0x{:x} RWCursor=0x{:x} TempSize=0x{:x}",
+                        reinterpret_cast<uintptr_t>(RXCursor), reinterpret_cast<uintptr_t>(RWCursor), CodeData.Size);
+    }
+    memcpy(RWCursor, TempCodeBuffer, CodeData.Size);
+#else
     // Copy over CodeBuffer contents
     memcpy(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size);
+#endif
   }
+  /* perf-silenced */ // LogMan::Msg::IFmt("[iOS] Arm64JIT: CompileCode done, returning");
 
   TempCodeBufferAllocator.DelayedDisownBuffer();
 
+#ifdef __APPLE__
+  // On iOS with TXM, RX pages are execute-only. __builtin___clear_cache does
+  // dc cvau (data cache clean) which needs read access and would fault on XO pages.
+  // Instead: clean data cache via the RW view, then invalidate i-cache via sys_icache_invalidate
+  // which handles execute-only pages on Apple Silicon.
+  {
+    auto* RWBegin = WritePtr(CodeBegin);
+    // Clean data cache for the RW view to ensure writes are visible
+    __builtin___clear_cache(reinterpret_cast<char*>(RWBegin), reinterpret_cast<char*>(RWBegin) + CodeOnlySize);
+    // Invalidate instruction cache for the RX view
+    sys_icache_invalidate(CodeBegin, CodeOnlySize);
+  }
+#elif defined(FEX_IOS_HOST)
+  // iOS-Madeira 2026-07-06: route the whole-block flush through
+  // NtFlushInstructionCache (kernel-coordinated __clear_cache /
+  // sys_icache_invalidate) instead of inline dc/ic asm. The inline
+  // broadcast never forced the required ISB on OTHER cores — a core
+  // entering a freshly-published block through stale (prefill-NOP)
+  // icache lines slid into the block tail and ILL'd at a 64-byte line
+  // boundary. The kernel IPI in the blessed flush closes that window;
+  // dcache clean by RX VA reaches the physical lines dirtied via the
+  // RW alias (PIPT). Pool RX pages are readable, so dc-by-RX is safe.
+  {
+    uint64_t MadeiraT0, MadeiraT1;
+    __asm volatile("mrs %0, CNTVCT_EL0" : "=r"(MadeiraT0));
+    NtFlushInstructionCache(reinterpret_cast<void*>(~0ull), CodeBegin, CodeOnlySize);
+    __asm volatile("mrs %0, CNTVCT_EL0" : "=r"(MadeiraT1));
+    __sync_add_and_fetch(&FEXCore::MadeiraCbCost::PublishFlushTicks, MadeiraT1 - MadeiraT0);
+    __sync_add_and_fetch(&FEXCore::MadeiraCbCost::PublishFlushCalls, 1);
+  }
+#else
   ClearICache(CodeBegin, CodeOnlySize);
+#endif
 
 #ifdef VIXL_DISASSEMBLER
   if (Disassemble() & FEXCore::Config::Disassemble::STATS) {
@@ -1205,8 +1396,16 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
   auto AllocatedInfo = AllocateCodeBufferInSharedCache(HostBytes.size());
 
   uint8_t* Dest = AllocatedInfo.BufferAllocationOffset;
+#if defined(FEX_IOS_HOST)
+  if (!Dest) {
+    return {};
+  }
+  memcpy(FEXCore::DualMap::WriteAddr(Dest), HostBytes.data(), HostBytes.size());
+  NtFlushInstructionCache(reinterpret_cast<void*>(~0ull), Dest, HostBytes.size());
+#else
   memcpy(Dest, HostBytes.data(), HostBytes.size());
   ClearICache(Dest, HostBytes.size());
+#endif
 
   CPUBackend::CompiledCode Result;
   Result.BlockBegin = Dest;

@@ -1,5 +1,15 @@
 // SPDX-License-Identifier: MIT
 
+// libkern/OSCacheControl.h is for cache invalidation when building NATIVE
+// iOS FEXCore (Phase 1 standalone .a path). When cross-compiling to a Windows
+// ARM64EC PE for iOS hosting, the target is Windows; libkern isn't available
+// and we use Windows cache-flush APIs instead. Gate this on the *build host*
+// being Apple (`__APPLE__` is defined when compiling natively on macOS) AND
+// not building for an arm64ec target.
+#if defined(__APPLE__) && !defined(__arm64ec__)
+#include <libkern/OSCacheControl.h>
+#endif
+
 #include "Common/VectorRegType.h"
 #include "Interface/Context/Context.h"
 #include "Interface/Core/CPUBackend.h"
@@ -8,10 +18,12 @@
 #include "Utils/MemberFunctionToPointer.h"
 
 #include <FEXCore/Config/Config.h>
+#include <FEXCore/Utils/DualMap.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Debug/InternalThreadState.h>
+#include <FEXCore/fextl/fmt.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/Event.h>
 #include <FEXCore/Utils/LogManager.h>
@@ -28,6 +40,12 @@
 #include <bit>
 #include <cstring>
 
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+// Set by ARM64EC/Module.cpp before the dispatcher is emitted, once every thread's frame carries
+// PEB->EcCodeBitMap (CpuStateFrame::IosEcCodeBitMap): the loop top's EC code check loads it from there.
+extern "C" uint32_t IosEcCodeBitMapCached = 0;
+#endif
+
 namespace FEXCore::CPU {
 
 static void SleepThread(FEXCore::Context::ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame) {
@@ -39,6 +57,18 @@ constexpr size_t MAX_DISPATCHER_CODE_SIZE = FEXCore::Utils::FEX_PAGE_SIZE * 4;
 Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
   : Arm64Emitter(ctx, FEXCore::Allocator::VirtualAlloc(MAX_DISPATCHER_CODE_SIZE, true), MAX_DISPATCHER_CODE_SIZE)
   , CTX {ctx} {
+#if defined(FEX_IOS_HOST) && !defined(ARCHITECTURE_arm64ec)
+  // The dispatcher is the first thing emitted in a process, and FEXCore::Allocator::VirtualAlloc
+  // refuses an executable allocation outside the JIT pool. Emitting into `nullptr + WriteOffset`
+  // is exactly the wild store that refusal exists to prevent, and nothing can run without a
+  // dispatcher, so stop here with the reason.
+  if (!GetBufferBase()) {
+    ERROR_AND_DIE_FMT("[jit-pool] dispatcher code buffer allocation failed ({} bytes, WriteOffset={:#x}) - no executable JIT-pool "
+                      "memory is available",
+                      MAX_DISPATCHER_CODE_SIZE, FEXCore::DualMap::WriteOffset);
+  }
+#endif
+  SetWriteOffset(FEXCore::DualMap::WriteOffset);
   EmitDispatcher();
 
   FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(GetBufferBase()), MAX_DISPATCHER_CODE_SIZE);
@@ -50,6 +80,17 @@ Dispatcher::~Dispatcher() {
     FEXCore::Allocator::VirtualFree(GetBufferBase(), BufferSize);
   }
 }
+
+#ifdef FEX_IOS_HOST
+/* iOS-Madeira ml306 (task #51): entry-state capture buffer for the CallbackPtr block.
+ * Layout: [0]=x0 [1]=x1 [2]=x16 [3]=x17 [4]=x30 [5]=sp [6]=entry count [7]=spare.
+ * Written by emitted code at CallbackPtr entry via a materialised constant address, so the
+ * capture works even when x0 is not a valid CpuStateFrame. Read by CompileBlock's [cb-entry]
+ * reporter in Core.cpp. Process-global and racy by design -- last entry wins; the counter says
+ * whether ANY entry happened, which is the primary question. */
+extern "C" uint64_t IosCbEntryLog[8];
+uint64_t IosCbEntryLog[8] {};
+#endif
 
 void Dispatcher::EmitDispatcher() {
   // Don't modify TMP3 since it contains our RIP once the block doesn't exist
@@ -79,7 +120,24 @@ void Dispatcher::EmitDispatcher() {
   // Push our memory base to the correct register
   // Move our thread pointer to the correct register
   // This is passed in to parameter 0 (x0)
+#if defined(ARCHITECTURE_arm64ec) && defined(FEX_IOS_HOST)
+  /* iOS-Madeira 2026-07-03: derive STATE from the thread's CPU area instead
+   * of trusting the caller's x0. Observed on iOS 27: the exit-linker path
+   * reached DispatchPtr with x0=0 (x28 had been zeroed after an EC call and
+   * every spill store was silently absorbed by the Wine page-0 Mach
+   * emulation), so the ReturningStackLocation store below dereferenced
+   * NULL+0x5c0 and derailed the thread into a NoExec loop. FillStaticRegs
+   * re-derives STATE from TPIDRRO_EL0 immediately after this prologue
+   * anyway — x0 was only ever used for this one store, so deriving here is
+   * strictly safer and matches the rest of the iOS dispatcher. */
+  mrs(TMP1, ARMEmitter::SystemRegister::TPIDRRO_EL0);
+  and_(ARMEmitter::Size::i64Bit, TMP1, TMP1, ~7ULL);
+  ldr(TMP1, TMP1, IosTebTsdOffset);
+  ldr(TMP1, TMP1, TEB_CPU_AREA_OFFSET);
+  ldr(STATE, TMP1, CPU_AREA_EMULATOR_DATA_OFFSET);
+#else
   mov(STATE, ARMEmitter::XReg::x0);
+#endif
 
   // Save this stack pointer so we can cleanly shutdown the emulation with a long jump
   // regardless of where we were in the stack
@@ -113,16 +171,58 @@ void Dispatcher::EmitDispatcher() {
   // Load ThreadState and write the target PC there
   ldr(STATE, EC_ENTRY_CPUAREA_REG, CPU_AREA_EMULATOR_DATA_OFFSET);
   str(EC_CALL_CHECKER_PC_REG, STATE_PTR(CpuStateFrame, State.rip));
+#ifdef FEX_IOS_HOST
+  /* iOS-Madeira ml299 (task #52): witness the value this path writes into State.rip.
+   * One extra store, per-thread, no branch -- see CoreState.h IosLastEnterECRip. If a later
+   * [iOS-bogusrip] reports the same value, EnterEC is PROVEN to be the writer; if it reports a
+   * different one, the leak is in BranchOps' L1-miss store or the JITCallback store instead and
+   * the ml298 inference was wrong. */
+  str(EC_CALL_CHECKER_PC_REG, STATE_PTR(CpuStateFrame, IosLastEnterECRip));
+#endif
 
   // Swap stacks to the emulator stack
   ldr(TMP1, EC_ENTRY_CPUAREA_REG, CPU_AREA_EMULATOR_STACK_BASE_OFFSET);
   add(ARMEmitter::Size::i64Bit, StaticRegisters[X86State::REG_RSP], ARMEmitter::Reg::rsp, 0);
   add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, TMP1, 0);
 
-  ldr(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+  if (CallRetStackUsed()) {
+    ldr(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+  }
 
   FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false, .SetPredRegs = true});
 
+#ifdef FEX_IOS_HOST
+  /* iOS-Madeira: skip the opportunistic call-ret-stack return on iOS. The
+   * call-ret stack is zero-initialized via memset (CallRetStack.h iOS branch),
+   * so the LDP loads (0,0) and cbnz takes us to LoopTop anyway. But if the
+   * memset somehow misses (iOS demand-fault quirks on the previously-NOACCESS
+   * region), the `ret x11` would jump to garbage. Force unconditional branch
+   * to LoopTop.
+   *
+   * 2026-05-15: tried to re-enable this path with cbz TMP2 + state writeback
+   * guards to address the host-PC-leaking-into-State.rip bug; broke MSVCP140
+   * DllMain at unix_calls=4523 (same shape as the dispatcher-guard regression
+   * in feedback_fex_dispatcher_guard_regression.md). Reverted. The host-PC
+   * leak needs a different angle. */
+  if (IosEcReturnWithRet) {
+    // An L1 hit is a block compiled for this address, never ARM64EC code: enter it with RET, which pops the
+    // predictor entry the guest CALL pushed when it left the JIT with BLR. The trap flag, a miss and an
+    // ARM64EC target (never in L1) take the loop top as before.
+    ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+    (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTop);
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, EC_CALL_CHECKER_PC_REG, ARMEmitter::ShiftType::LSL,
+         FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+    add(TMP1, TMP1, TMP2);
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, 0);
+    sub(TMP2, TMP2, EC_CALL_CHECKER_PC_REG);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &LoopTop);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &LoopTop);
+    ret(TMP4);
+  } else {
+    (void)b(&LoopTop);
+  }
+#else
   // As ARM64EC uses this as an entrypoint for both guest calls and host returns, opportunistically try to return
   // using the call-ret stack to avoid unbalancing it.
   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
@@ -133,6 +233,7 @@ void Dispatcher::EmitDispatcher() {
   // If the entry at the TOS is for the target address, pop it and return to the JIT code
   add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
   ret(TMP2);
+#endif
 
   // Enter JIT
 #endif
@@ -150,8 +251,22 @@ void Dispatcher::EmitDispatcher() {
   // Clobbers TMP1/2
   // Check the EC code bitmap incase we need to exit the JIT to call into native code.
   ARMEmitter::ForwardLabel l_NotECCode;
+#ifdef FEX_IOS_HOST
+  if (IosEcCodeBitMapCached) {
+    // PEB->EcCodeBitMap as stored in this thread's frame: one load instead of the TEB/PEB walk below.
+    ldr(TMP1, STATE_PTR(CpuStateFrame, IosEcCodeBitMap));
+  } else {
+    // iOS clobbers x18 — read TEB from TPIDRRO_EL0+TSD slot 275 instead.
+    mrs(TMP1, ARMEmitter::SystemRegister::TPIDRRO_EL0);
+    and_(ARMEmitter::Size::i64Bit, TMP1, TMP1, ~7ULL);
+    ldr(TMP1, TMP1, IosTebTsdOffset);
+    ldr(TMP1, TMP1, TEB_PEB_OFFSET);
+    ldr(TMP1, TMP1, PEB_EC_CODE_BITMAP_OFFSET);
+  }
+#else
   ldr(TMP1, ARMEmitter::XReg::x18, TEB_PEB_OFFSET);
   ldr(TMP1, TMP1, PEB_EC_CODE_BITMAP_OFFSET);
+#endif
 
   lsr(ARMEmitter::Size::i64Bit, TMP2, RipReg, 18);
   ldr(TMP1, TMP1, TMP2, ARMEmitter::ExtendedType::LSL_64, 3);
@@ -159,7 +274,9 @@ void Dispatcher::EmitDispatcher() {
   lsrv(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
   (void)tbz(TMP1, 0, &l_NotECCode);
 
-  str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+  if (CallRetStackUsed()) {
+    str(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+  }
 
   add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
   mov(EC_CALL_CHECKER_PC_REG, RipReg);
@@ -173,6 +290,36 @@ void Dispatcher::EmitDispatcher() {
   (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &CompileSingleStep);
 
   ARMEmitter::ForwardLabel NoBlock;
+
+  /* iOS-Madeira 2026-07-03 perf: probe the L1 cache FIRST at loop top.
+   *
+   * Upstream's loop-top lookup goes straight to the L2 page table, which
+   * masks addresses to Config.VirtualMemSize (64GB). Wine on iOS maps PE
+   * DLLs at ~0x7EEx_xxxx_xxxx (~500GB): every DLL-code lookup aliases in
+   * L2, fails the entry compare, and falls through to the ~60us C++
+   * CompileBlock path. Measured: ~15K such fallbacks per menu frame
+   * (~0.9s/frame = the whole frame time), while the L1 — full 64-bit
+   * compare, populated by every C++ hit via CacheBlockMapping — sat warm
+   * and unread on this path (only indirect-branch sites probe it).
+   * Probing L1 here turns those fallbacks into ~ns hits. Thumper's exe at
+   * 0x140000000 fits inside VirtualMemSize, which is why the exe-heavy
+   * loading screen already ran at 60 FPS while DLL-heavy phases crawled.
+   *
+   * Register use mirrors the L2 sequence below (TMP1/2/4 scratch, RipReg
+   * preserved); no flag-setting instructions (NZCV must survive here). */
+  {
+    ARMEmitter::ForwardLabel L1Miss;
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+    // Entry address = L1Pointer + ((RIP << ilog2(entry size)) & pre-scaled mask)
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+    add(TMP1, TMP1, TMP2);
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, 0);
+    sub(TMP2, TMP2, RipReg);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &L1Miss);
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &L1Miss);
+    br(TMP4);
+    (void)Bind(&L1Miss);
+  }
 
   if (DisableL2Cache()) {
     (void)b(&NoBlock);
@@ -258,7 +405,15 @@ void Dispatcher::EmitDispatcher() {
 #endif
 
 #ifdef ARCHITECTURE_arm64ec
+#ifdef FEX_IOS_HOST
+    // iOS x18 quirk: TEB read via TPIDRRO_EL0+TSD slot 275.
+    mrs(TMP2, ARMEmitter::SystemRegister::TPIDRRO_EL0);
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, ~7ULL);
+    ldr(TMP2, TMP2, IosTebTsdOffset);
+    ldr(TMP2, TMP2, TEB_CPU_AREA_OFFSET);
+#else
     ldr(TMP2, ARMEmitter::XReg::x18, TEB_CPU_AREA_OFFSET);
+#endif
     LoadConstant(ARMEmitter::Size::i32Bit, TMP1, 1);
     strb(TMP1.W(), TMP2, CPU_AREA_IN_SYSCALL_CALLBACK_OFFSET);
 #endif
@@ -266,7 +421,14 @@ void Dispatcher::EmitDispatcher() {
     Body();
 
 #ifdef ARCHITECTURE_arm64ec
+#ifdef FEX_IOS_HOST
+    mrs(TMP2, ARMEmitter::SystemRegister::TPIDRRO_EL0);
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, ~7ULL);
+    ldr(TMP2, TMP2, IosTebTsdOffset);
+    ldr(TMP2, TMP2, TEB_CPU_AREA_OFFSET);
+#else
     ldr(TMP2, ARMEmitter::XReg::x18, TEB_CPU_AREA_OFFSET);
+#endif
     strb(ARMEmitter::WReg::zr, TMP2, CPU_AREA_IN_SYSCALL_CALLBACK_OFFSET);
 #endif
 
@@ -275,16 +437,11 @@ void Dispatcher::EmitDispatcher() {
     sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1);
     str(TMP2, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
 
-    // Trigger segfault if any deferred signals are pending
-    constexpr size_t InterruptPageOffset =
-      offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
-    if constexpr (InterruptPageOffset <= 32760) {
-      str(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
-    } else {
-      // Need to use vector 128-bit store for this range.
-      // Doesn't matter which register we use to store.
-      str(ARMEmitter::QReg::q0, STATE, InterruptPageOffset);
-    }
+    // The page can be more than 4095 bytes from the frame after alignment.
+    constexpr auto FaultPageOffset = offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) -
+                                     offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP2, FaultPageOffset);
+    strb(ARMEmitter::XReg::zr, STATE, TMP2, ARMEmitter::ExtendedType::LSL_64, 0);
 #endif
   };
 
@@ -398,44 +555,22 @@ void Dispatcher::EmitDispatcher() {
   }
 
   {
-    // Guest SIGILL handler
-    // Needs to be distinct from the SignalHandlerReturnAddress
-    GuestSignal_SIGILL = GetCursorAddress<uint64_t>();
+    // Faultless synchronous signal.
+    // Some games abuse SIGILL/SIGTRAP/SIGSEGV heavily and the fault overhead is visible.
+    // Instead of double faulting, clean up state and jump to the frontend to handle this.
+    // `FEXCore::Core::CpuStateFrame::SynchronousFaultData` needs to be setup at this point.
+    GuestSignal_SynchronousFault = GetCursorAddress<uint64_t>();
 
     SpillStaticRegs(TMP1);
 
-    hlt(0);
-  }
+    ldr(ARMEmitter::XReg::x0, &l_CTX);
+    mov(ARMEmitter::XReg::x1, STATE);
+    ldr(ARMEmitter::XReg::x2, STATE_PTR(CpuStateFrame, Pointers.SynchronousExceptionHandler));
 
-  {
-    // Guest SIGTRAP handler
-    // Needs to be distinct from the SignalHandlerReturnAddress
-    GuestSignal_SIGTRAP = GetCursorAddress<uint64_t>();
-
-    SpillStaticRegs(TMP1);
-
-    brk(0);
-  }
-
-  {
-    // Guest Overflow handler
-    // Needs to be distinct from the SignalHandlerReturnAddress
-    GuestSignal_SIGSEGV = GetCursorAddress<uint64_t>();
-
-    SpillStaticRegs(TMP1);
-
-    // hlt/udf = SIGILL
-    // brk = SIGTRAP
-    // ??? = SIGSEGV
-    // Force a SIGSEGV by loading zero
-    if (CTX->ExitOnHLTEnabled()) {
-      ldr(ARMEmitter::XReg::x0, STATE_PTR(CpuStateFrame, ReturningStackLocation));
-      add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::r0, 0);
-      PopCalleeSavedRegisters();
-      ret();
+    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+      GenerateIndirectRuntimeCall<void, void*, void*>(ARMEmitter::Reg::r2);
     } else {
-      LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, 0);
-      ldr(ARMEmitter::XReg::x1, ARMEmitter::Reg::r1);
+      br(ARMEmitter::Reg::r2);
     }
   }
 
@@ -458,8 +593,38 @@ void Dispatcher::EmitDispatcher() {
     }
 
     PauseReturnInstruction = GetCursorAddress<uint64_t>();
+#ifdef FEX_IOS_HOST
+    /* iOS-Madeira ml325 -- THE #51 ROOT CAUSE.
+     *
+     * Upstream ends this block with hlt(0) and relies on the signal handler to notice
+     * Pc == PauseReturnInstruction and resume via RestoreThreadState(TYPE_PAUSE)
+     * (LinuxEmulation/SignalDelegator.cpp). That handler is Linux-only: the ARM64EC
+     * exception path in Source/Windows/ARM64EC/Module.cpp never references
+     * PauseReturnInstruction, because on real Windows this block is unreachable
+     * (suspension goes through the SuspendDoorbell / ExitFunctionSuspendPoint brk).
+     * On iOS we DO reach it -- ml324 counted 269 arrivals in one webhelper run.
+     *
+     * With no handler, the hlt raises c000001d and execution resumes at pc+4, which is
+     * the very next emitted byte: CallbackPtr's prologue. That is the entire "#51
+     * ReentrantCallback" mystery -- CallbackPtr was never CALLED, it was FALLEN INTO.
+     * The registers it captures are leftovers, which is why x0(Frame) was NULL, LR was
+     * garbage or 0, and x1 carried an arbitrary host-heap arena address -- and that
+     * address then became State.rip and produced the recurring
+     * [iOS-bogusrip] band=host-heap(0x7c-0x7f) GuestRIP=<arena>+0x0?0080 reports.
+     * ml323/ml324 tie the two together directly: the same 0x7ea00f0080 appears as the
+     * bogus GuestRIP and as x1 at the phantom callback entry.
+     *
+     * SleepThread has returned, so the correct action is simply to resume guest
+     * execution. Static registers were spilled by ThreadPauseHandlerAddressSpillSRA
+     * above, so re-enter through the FillSRA loop top: it refills them and dispatches
+     * to State.rip -- exactly "start running again", with no fault round trip.
+     * PauseReturnInstruction is still published so a future handler can match it. */
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP1, AbsoluteLoopTopAddressFillSRA);
+    br(TMP1);
+#else
     // Fault to start running again
     hlt(0);
+#endif
   }
 
   {
@@ -483,8 +648,46 @@ void Dispatcher::EmitDispatcher() {
     // We expect the thunk to have previously pushed the registers it was using
     PushCalleeSavedRegisters();
 
+#ifdef FEX_IOS_HOST
+    /* iOS-Madeira ml306 (task #51): full entry-state capture into a STATIC buffer.
+     *
+     * ml302/ml306 proved this prologue's str(x1, State.rip) writes the recurring bad guest RIP
+     * (IosLastCallbackRip == GuestRIP, 2/2 host-heap-band hits), and the ml303 LR witness came
+     * back LR=0 -- so the block is entered by a plain `br` with no link register, and the
+     * "LR names the branch site" plan is dead. Worse, the ml303/ml304 [cb-entry] gate keyed on
+     * LR != 0, so LR=0 entries were invisible to it -- the very case that occurs.
+     *
+     * This capture fixes both flaws: it records x0/x1/x16/x17/x30/sp plus a counter into a
+     * static buffer whose address is materialised as a constant, so it works even if x0 is NOT
+     * a valid frame (an errant entry is exactly when it might not be), and counts every entry
+     * regardless of LR. x19/x20 are safe scratch here: PushCalleeSavedRegisters just saved them
+     * and the mov(STATE, x0) below re-establishes the only register contract that matters.
+     * x16/x17 are included because a `br` reaching here most plausibly came through one of the
+     * IP registers; whichever still holds an address near CallbackPtr names the branch. */
+    LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r19, reinterpret_cast<uint64_t>(&IosCbEntryLog[0]));
+    stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x0, ARMEmitter::XReg::x1, ARMEmitter::Reg::r19, 0);
+    stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x16, ARMEmitter::XReg::x17, ARMEmitter::Reg::r19, 16);
+    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r20, ARMEmitter::Reg::rsp, 0);
+    stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x30, ARMEmitter::XReg::x20, ARMEmitter::Reg::r19, 32);
+    ldr(ARMEmitter::XReg::x20, ARMEmitter::Reg::r19, 48);
+    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r20, ARMEmitter::Reg::r20, 1);
+    str(ARMEmitter::XReg::x20, ARMEmitter::Reg::r19, 48);
+    /* ml307: capture the SRA guest-RSP register (x23) and the top guest-stack qword it points at.
+     * ml307 proved this block RECURSES (sp -0xa0/entry) with x0=0 (null Frame) x1=RIP(bogus), and
+     * the entry is neither a bl (x30 stale) nor a br x16/x17 (both hold small non-addresses). A
+     * ret-style entry would take its target from a return stack; capturing guest RSP and [RSP]
+     * distinguishes "guest RET to a stale host addr" from "L1-lookup br to a corrupt host target".
+     * x23 is the SRA RSP on this target; guarded read so a bad RSP cannot fault the probe. */
+    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r20, ARMEmitter::XReg::x23, 0);
+    str(ARMEmitter::XReg::x20, ARMEmitter::Reg::r19, 56);       // [7] = guest RSP (x23)
+#endif
+
     // First thing we need to move the thread state pointer back in to our register
     mov(STATE, ARMEmitter::XReg::x0);
+#ifdef FEX_IOS_HOST
+    /* ml303 witnesses, kept: per-frame copies for the [bogus-writer] discriminator. */
+    str(ARMEmitter::XReg::x30, STATE_PTR(CpuStateFrame, IosLastCallbackLR));
+#endif
 
     // Make sure to adjust the refcounter so we don't clear the cache now
     ldr(ARMEmitter::WReg::w2, STATE_PTR(CpuStateFrame, SignalHandlerRefCounter));
@@ -505,14 +708,68 @@ void Dispatcher::EmitDispatcher() {
 
     // Store RIP to the context state
     str(ARMEmitter::XReg::x1, STATE_PTR(CpuStateFrame, State.rip));
+#ifdef FEX_IOS_HOST
+    /* iOS-Madeira ml302 (task #51): witness this store -- see CoreState.h IosLastCallbackRip. */
+    str(ARMEmitter::XReg::x1, STATE_PTR(CpuStateFrame, IosLastCallbackRip));
+#endif
 
     // load static regs
     FillStaticRegs();
-    stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+#ifdef ARCHITECTURE_arm64ec
+    // iOS-Madeira 2026-05-18: inline bounds-guard (Tier-2). The JITCallback
+    // sentinel push uses REG_CALLRET_SP after FillStaticRegs, which on iOS
+    // ARM64EC reloads x17 from State.callret_sp. If State has drifted OOB
+    // (e.g. underflow during prior dispatch), reset before stp to avoid
+    // writing the sentinel into JIT code memory.
+    if (CallRetStackUsed()) {
+      ARMEmitter::ForwardLabel l_callret_ok;
+      ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp_base));
+      sub(ARMEmitter::Size::i64Bit, TMP1, REG_CALLRET_SP, TMP1);
+      lsr(ARMEmitter::Size::i64Bit, TMP1, TMP1, 23);   /* madeira-bcd: 8 MiB call-return stack: the reservation is 2^23 */
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &l_callret_ok);
+      ldr(REG_CALLRET_SP, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp_base));
+      add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x400000);
+      (void)Bind(&l_callret_ok);
+    }
+#endif
+    if (CallRetStackUsed()) {
+      // The sentinel makes a RET taken inside the callback pop {0,0} and mispredict. Without a
+      // shadow stack there is neither a push nor a pop, so there is nothing to seed.
+      stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+    }
 
     // Now go back to the regular dispatcher loop
     (void)b(&LoopTop);
   }
+
+  auto EmitL1Lookup = [&](int rip_offset = 0) {
+    // L1 lookup after syscall. Mirrors the implementation in `ExitFunction`.
+    // Most syscall instructions just return to the following RIP, so it is highly likely to be in the L1 in tight loops.
+    ldr(TMP3, STATE_PTR(CpuStateFrame, State.rip));
+
+    // TF may be set: a single-stepped SYSCALL or CPUID. An L1 hit would jump into a block compiled without the
+    // per-instruction single-step trap, and the trap would only be raised at the next dispatcher entry, instructions
+    // later. The loop top checks TF and compiles single-step blocks.
+    ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+    (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTop);
+
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+
+    if (rip_offset) {
+      add(ARMEmitter::Size::i64Bit, TMP3, TMP3, rip_offset);
+    }
+
+    // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
+    // L1Mask is pre-shifted.
+    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP3, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+    add(TMP1, TMP1, TMP2);
+
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+
+    sub(TMP1, TMP1, TMP3);
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
+    br(TMP2);
+  };
 
   {
     // All dynamic and static registers are spilled coming in to this handler.
@@ -546,8 +803,91 @@ void Dispatcher::EmitDispatcher() {
     // We can safely claim we are no longer in a syscall
     str(ARMEmitter::XReg::zr, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
 
-    // Now go back to the regular dispatcher loop
-    (void)b(&LoopTop);
+    EmitL1Lookup();
+  }
+
+  {
+    // All dynamic and static registers are spilled coming in to this handler.
+    // It's also the end of block and RIP might have changed, so we jump directly to the top of the loop.
+    ThreadDispatchCPUIDHandler = GetCursorAddress<uint64_t>();
+
+    // CPUID behaves like an ISB.
+    isb();
+
+    auto RAXReg = GetX86GPRMapping(FEXCore::X86State::REG_RAX);
+    auto RBXReg = GetX86GPRMapping(FEXCore::X86State::REG_RBX);
+    auto RCXReg = GetX86GPRMapping(FEXCore::X86State::REG_RCX);
+    auto RDXReg = GetX86GPRMapping(FEXCore::X86State::REG_RDX);
+
+    ARMEmitter::ForwardLabel SetupCPUIDFault {};
+    ldr(TMP2, STATE, offsetof(FEXCore::Core::CPUState, CoreFlags));
+    (void)tbz(TMP2, FEXCore::ilog2(FEXCore::ToUnderlying(FEXCore::Core::CoreFlagsEnum::CPUID_ENABLED)), &SetupCPUIDFault);
+
+    // TMP1 passes the instruction size. Usually only 2-bytes but prefixes can make it 15.
+    ldr(TMP2, STATE_PTR(CpuStateFrame, State.rip));
+    add(TMP2, TMP2, TMP1);
+    str(TMP2, STATE_PTR(CpuStateFrame, State.rip));
+
+    mov(ARMEmitter::XReg::x1, RAXReg.X());
+    mov(ARMEmitter::XReg::x2, RCXReg.X());
+
+    // x0 = CPUID Handler
+    // x1 = CPUID Function (RAX)
+    // x2 = CPUID Leaf (RCX)
+    ldr(ARMEmitter::XReg::x0, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.CPUIDObj));
+    ldr(ARMEmitter::XReg::x3, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.CPUIDFunction));
+
+    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+      GenerateIndirectRuntimeCall<__uint128_t, void*, uint64_t, uint64_t>(ARMEmitter::Reg::r3);
+    } else {
+      blr(ARMEmitter::Reg::r3);
+    }
+
+    // Results are in x0, x1
+    auto Res0 = ARMEmitter::Reg::r0;
+    auto Res1 = ARMEmitter::Reg::r1;
+
+    if (!TMP_ABIARGS) {
+      // SRA Overlaps, need to move.
+      mov(ARMEmitter::Size::i64Bit, TMP1, Res0);
+      mov(ARMEmitter::Size::i64Bit, TMP2, Res1);
+      Res0 = TMP1;
+      Res1 = TMP2;
+    }
+
+    FillStaticRegs();
+
+    // Results need to be moved to 32-bit EAX, ECX, EBX, EDX.
+    mov(ARMEmitter::Size::i32Bit, RAXReg, Res0);
+    mov(ARMEmitter::Size::i32Bit, RCXReg, Res1);
+    ubfx(ARMEmitter::Size::i64Bit, RBXReg, Res0, 32, 32);
+    ubfx(ARMEmitter::Size::i64Bit, RDXReg, Res1, 32, 32);
+
+    EmitL1Lookup();
+
+    // CPUID fault handling
+    (void)Bind(&SetupCPUIDFault);
+
+    constexpr Core::CpuStateFrame::SynchronousFaultDataStruct State = {
+      .FaultToTopAndGeneratedException = 1,
+      .Signal = Core::FAULT_SIGSEGV,
+      .TrapNo = X86State::X86_TRAPNO_GP,
+      .si_code = 0x80,
+      .err_code = 0,
+      .FaultAddress = 0, // Comes from register.
+    };
+
+    uint64_t Constant {};
+    memcpy(&Constant, &State, sizeof(uint64_t));
+
+    LoadConstant(ARMEmitter::Size::i64Bit, TMP1, static_cast<uint64_t>(Constant));
+
+    str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData));
+    ldr(TMP2, STATE_PTR(CpuStateFrame, State.rip));
+    str(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData) + 8);
+
+    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SynchronousFault));
+    br(TMP1);
   }
 
   {
@@ -571,44 +911,6 @@ void Dispatcher::EmitDispatcher() {
     // Now go back to the regular dispatcher loop
     (void)b(&LoopTop);
   }
-
-  auto EmitLongALUOpHandler = [&](auto R, auto Offset) {
-    auto Address = GetCursorAddress<uint64_t>();
-
-    PushDynamicRegs(TMP4);
-    SpillStaticRegs(TMP4);
-
-    if (!TMP_ABIARGS) {
-      mov(ARMEmitter::XReg::x0, TMP1);
-      mov(ARMEmitter::XReg::x1, TMP2);
-      mov(ARMEmitter::XReg::x2, TMP3);
-    }
-
-    ldr(ARMEmitter::XReg::x3, R, Offset);
-    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
-      GenerateIndirectRuntimeCall<__uint128_t, uint64_t, uint64_t, uint64_t>(ARMEmitter::Reg::r3);
-    } else {
-      blr(ARMEmitter::Reg::r3);
-    }
-
-    // Result is now in x0, x1
-    if (!TMP_ABIARGS) {
-      mov(TMP1, ARMEmitter::XReg::x0);
-      mov(TMP2, ARMEmitter::XReg::x1);
-    }
-
-    FillStaticRegs();
-
-    // Fix the stack and any values that were stepped on
-    PopDynamicRegs();
-
-    // Go back to our code block
-    ret();
-    return Address;
-  };
-
-  LUDIVHandlerAddress = EmitLongALUOpHandler(STATE_PTR(CpuStateFrame, Pointers.LUDIV));
-  LDIVHandlerAddress = EmitLongALUOpHandler(STATE_PTR(CpuStateFrame, Pointers.LDIV));
 
   EmitF64Sin();
   EmitF64Cos();
@@ -665,7 +967,58 @@ void Dispatcher::EmitDispatcher() {
 
   Start = reinterpret_cast<uint64_t>(DispatchPtr);
   End = GetCursorAddress<uint64_t>();
+
+#ifdef FEX_IOS_HOST
+  /* iOS-Madeira ml298 (task #52): PUBLISH THE DISPATCHER ADDRESS MAP.
+   *
+   * ml297's [bogus-host] dump proved CompileBlock is reached with the guest RIP taken from x12,
+   * but there is no way to tell from a raw host address WHICH dispatcher entry ran -- and that is
+   * the whole question here, because AbsoluteLoopTopAddressEnterEC is the path that does
+   *   str(EC_CALL_CHECKER_PC_REG, State.rip)
+   * i.e. the suspected host-PC-into-guest-RIP write. Emitting the map once lets any host address
+   * in a later dump be attributed offline, with no extra device runs.
+   *
+   * Note these are emitted-code addresses, so they move every run; the map must be read from the
+   * SAME log as the dump it is used to interpret. */
+  LogMan::Msg::EFmt("[disp-addrs] dispatcher=[{:#x},{:#x}) LoopTop={:#x} LoopTopFillSRA={:#x} "
+                    "EnterEC={:#x} EnterECFillSRA={:#x} CallbackPtr={:#x} Dispatch={:#x}",
+                    Start, End, AbsoluteLoopTopAddress, AbsoluteLoopTopAddressFillSRA, AbsoluteLoopTopAddressEnterEC,
+                    AbsoluteLoopTopAddressEnterECFillSRA, reinterpret_cast<uint64_t>(CallbackPtr),
+                    reinterpret_cast<uint64_t>(DispatchPtr));
+#endif
+  // sys_icache_invalidate is from libkern (Apple-native only). When cross-
+  // compiling to Windows ARM64EC PE, libkern isn't available — use the
+  // portable ClearICache path instead. Gate on build host AND target.
+#if defined(__APPLE__) && !defined(__arm64ec__)
+  {
+    auto DispatchSize = End - reinterpret_cast<uint64_t>(DispatchPtr);
+    auto* RWPtr = WritePtr(reinterpret_cast<uint8_t*>(DispatchPtr));
+    __builtin___clear_cache(reinterpret_cast<char*>(RWPtr), reinterpret_cast<char*>(RWPtr) + DispatchSize);
+    sys_icache_invalidate(reinterpret_cast<void*>(DispatchPtr), DispatchSize);
+  }
+#elif defined(FEX_IOS_HOST)
+  // Same dual-map I-cache flush as JIT.cpp for the ARM64EC PE build.
+  // Uses inline asm — sys_icache_invalidate isn't available in PE builds.
+  // 2026-07-02: stride hardcoded to 64 bytes (true for all Apple Silicon).
+  // Reading CTR_EL0 faults on iOS 27 when executed from JIT-pool memory —
+  // see the matching comment in JIT.cpp.
+  {
+    auto DispatchSize = End - reinterpret_cast<uint64_t>(DispatchPtr);
+    auto* RWPtr = WritePtr(reinterpret_cast<uint8_t*>(DispatchPtr));
+    auto* RXPtr = reinterpret_cast<uint8_t*>(DispatchPtr);
+    constexpr size_t kCacheLine = 64;
+    for (size_t off = 0; off < DispatchSize; off += kCacheLine) {
+      __asm__ volatile("dc cvau, %0" :: "r"(RWPtr + off) : "memory");
+    }
+    __asm__ volatile("dsb ish" ::: "memory");
+    for (size_t off = 0; off < DispatchSize; off += kCacheLine) {
+      __asm__ volatile("ic ivau, %0" :: "r"(RXPtr + off) : "memory");
+    }
+    __asm__ volatile("dsb ish; isb" ::: "memory");
+  }
+#else
   ClearICache(reinterpret_cast<void*>(DispatchPtr), End - reinterpret_cast<uint64_t>(DispatchPtr));
+#endif
 
   if (CTX->Config.BlockJITNaming()) {
     fextl::string Name = fextl::fmt::format("Dispatch_{}", FHU::Syscalls::gettid());
@@ -2686,14 +3039,11 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread) 
     Ptrs.ThreadStopHandlerSpillSRA = ThreadStopHandlerAddressSpillSRA;
     Ptrs.ThreadPauseHandlerSpillSRA = ThreadPauseHandlerAddressSpillSRA;
     Ptrs.ThreadDispatchSyscallHandler = ThreadDispatchSyscallHandler;
+    Ptrs.ThreadDispatchCPUIDHandler = ThreadDispatchCPUIDHandler;
     Ptrs.ThreadDispatchRemoveCodeEntry = ThreadDispatchRemoveCodeEntry;
-    Ptrs.GuestSignal_SIGILL = GuestSignal_SIGILL;
-    Ptrs.GuestSignal_SIGTRAP = GuestSignal_SIGTRAP;
-    Ptrs.GuestSignal_SIGSEGV = GuestSignal_SIGSEGV;
+    Ptrs.GuestSignal_SynchronousFault = GuestSignal_SynchronousFault;
     Ptrs.SignalReturnHandler = SignalHandlerReturnAddress;
     Ptrs.SignalReturnHandlerRT = SignalHandlerReturnAddressRT;
-    Ptrs.LUDIVHandler = LUDIVHandlerAddress;
-    Ptrs.LDIVHandler = LDIVHandlerAddress;
     Ptrs.F64SinHandler = F64SinHandlerAddress;
     Ptrs.F64CosHandler = F64CosHandlerAddress;
     Ptrs.F64TanHandler = F64TanHandlerAddress;

@@ -2,6 +2,7 @@
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/Utils/LogManager.h>
 
+#include <atomic>
 #include <cstdint>
 #include <windef.h>
 #include <winbase.h>
@@ -44,6 +45,10 @@ static NTSTATUS __attribute__((naked)) TrampolineCall(unixlib_handle_t, unsigned
 }
 #endif
 bool Init(HMODULE NtDll) {
+#ifdef FEX_IOS_HOST
+  // No FEX unixlib on iOS. Preserve the supported fallback for each function.
+  return false;
+#endif
   const auto Sym = GetProcAddress(NtDll, "__wine_unix_call_dispatcher");
   WineServerHandleToFd = reinterpret_cast<wine_server_handle_to_fd_t>(GetProcAddress(NtDll, "wine_server_handle_to_fd"));
 
@@ -76,9 +81,23 @@ bool Init(HMODULE NtDll) {
     return NtQueryVirtualMemory(NtCurrentProcess(), &__ImageBase, MemoryWineUnixFuncs, &UnixLibHandle, sizeof(UnixLibHandle), nullptr) == 0;
   };
 
+#ifdef FEX_IOS_HOST
+  /* iOS-Madeira (FEX-2607 rebase): the new load-by-name unixlib method
+   * (TryNewWineMethod) expects a separate "libarm64ecfex" .so unixlib. iOS has
+   * no .so files — load_unixlib_by_name dlopen()s a nonexistent path and can
+   * return a bogus handle whose funcs table is garbage; the dispatcher then
+   * blr's into code bytes (the post-rebase fault storm). The old
+   * MemoryWineUnixFuncs-on-__ImageBase path is the one our iOS ntdll-unix
+   * actually implements and what ios-port always used. Force it. */
+  (void)TryNewWineMethod;
+  if (!TryOldWineMethod()) {
+    return false;
+  }
+#else
   if (!TryNewWineMethod() && !TryOldWineMethod()) {
     return false;
   }
+#endif
 
 #ifdef ARCHITECTURE_arm64ec
   UnixCallDispatcherDirect = *reinterpret_cast<decltype(__wine_unix_call_dispatcher)*>(Sym);
@@ -88,7 +107,7 @@ bool Init(HMODULE NtDll) {
 #endif
 
   // Give a log saying that the unix lib was loaded.
-  LogMan::Msg::IFmt("FEX: Loaded FEXUnixLib");
+  LogMan::Msg::IFmt("FEX: Loaded FEXUnixLib (UnixLibHandle=0x{:x})", static_cast<unsigned long long>(UnixLibHandle));
   return true;
 }
 
@@ -135,6 +154,35 @@ void VirtualTHPControl(const void* Ptr, size_t Size, FEXCore::Allocator::THPCont
 }
 
 void VirtualName(const char* Name, const void* Ptr, size_t Size) {
+#ifdef FEX_IOS_HOST
+  /* iOS-Madeira ml294 (task #51): PUBLISH FEX'S OWN NAME FOR EVERY HOST ALLOCATION.
+   *
+   * The prctl/unixlib naming below is meaningless on iOS, so this was a pure no-op --
+   * which meant FEX already knew the identity of every region it allocates and we were
+   * throwing that away.
+   *
+   * ml293 established that the recurring bogus guest RIP (<arena>+0xd0080/0xe0080/0xf0080)
+   * lands inside FEX's OWN 512MB host reservations, not Chromium's heap: all 23 [bigres]
+   * requests carry guest rsp=0/rip=0 (no guest context), two per thread, issued at FEX
+   * thread init. ml283 independently showed x28 (the CpuStateFrame pointer) = 0x7c20001140,
+   * i.e. a ThreadState living in one of those same arenas.
+   *
+   * So the question is no longer "what heap is this" but "WHICH FEX STRUCTURE". FEX names
+   * them itself -- FEXMem_ThreadState, FEXMem_Lookup, FEXMem_Lookup_L1, FEXMem_CallRetStacks,
+   * FEXMemJIT, FEXMem_Misc, FEXMem -- so emit name+range and the bogus RIP can be matched to
+   * a named structure offline, with no further device runs.
+   *
+   * This replaces a no-op, so it cannot change behaviour. Capped so a per-thread allocation
+   * pattern cannot storm the log. */
+  {
+    static std::atomic<uint32_t> NameCount {0};
+    if (NameCount.fetch_add(1) < 256) {
+      LogMan::Msg::EFmt("[vname] {} {:#x}..{:#x} size={:#x}", Name ? Name : "<null>", reinterpret_cast<uintptr_t>(Ptr),
+                        reinterpret_cast<uintptr_t>(Ptr) + Size, Size);
+    }
+  }
+  return;
+#endif
   if (!SupportsVirtualName || !Available()) {
     return;
   }
@@ -208,6 +256,17 @@ uint32_t GetPID() {
   }
 
   return GetCurrentProcessId();
+}
+
+bool SupportsTPIDRRO_CPU() {
+  if (Available()) {
+    FEXUnixLib_CheckSupportsTPIDRRO_CPU Args {};
+    Call(FEXUnixLibFunctions::CheckSupportsTPIDRRO_CPU, &Args);
+    // 1 means supports, anything else is unsupported.
+    return Args.Result == 1;
+  }
+
+  return false;
 }
 
 } // namespace FEX::Windows::UnixLib

@@ -30,8 +30,55 @@ Ref OpDispatchBuilder::GetX87Top() {
   return _LoadContextGPR(OpSize::i8Bit, offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_TOP_LOC);
 }
 
+// madeira-bcd x87-exact: added {
+// Both are called only with the switch on (FPState::X87ExactInt64).
+// Save the original integer in the architectural 80-bit format when it is known.
+Ref OpDispatchBuilder::SaveReducedX87Value(Ref Top, Ref Value) {
+  Ref Mask = _LoadContextGPR(OpSize::i32Bit, offsetof(Core::CpuStateFrame, x87_exact_valid));
+  Ref Tags = _LoadContextGPR(OpSize::i8Bit, offsetof(Core::CPUState, AbridgedFTW));
+  Ref Valid = _And(OpSize::i64Bit, _Lshr(OpSize::i64Bit, _And(OpSize::i64Bit, Mask, Tags), Top), Constant(1));
+  Ref Integer = _LoadContextGPRIndexed(_Lshl(OpSize::i32Bit, Top, Constant(1)), OpSize::i64Bit, offsetof(Core::CpuStateFrame, x87_exact_int), 8);
+  Ref Zero = Constant(0);
+  Ref Sign = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::SLT, Integer, Zero, Constant(0x8000), Zero);
+  Ref Magnitude = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::SLT, Integer, Zero, Sub(OpSize::i64Bit, Zero, Integer), Integer);
+  Ref Shift = Sub(OpSize::i64Bit, Constant(63), _FindMSB(OpSize::i64Bit, Magnitude));
+  Ref Mantissa = _Lshl(OpSize::i64Bit, Magnitude, Shift);
+  Ref Exponent = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, Magnitude, Zero, Zero, Sub(OpSize::i64Bit, Constant(0x403e), Shift));
+  Ref Original = _F80CVTTo(Value, OpSize::i64Bit);
+  Ref Low = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, Valid, Zero, Mantissa, _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Original, 0));
+  Ref High = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, Valid, Zero, _Or(OpSize::i64Bit, Sign, Exponent), _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Original, 1));
+  return _VLoadTwoGPRs(Low, High);
+}
+
+// Recover an exact signed integer only when the saved 80-bit value is integral and in range.
+Ref OpDispatchBuilder::RestoreReducedX87Value(Ref Top, Ref Value, Ref Mask) {
+  Ref Zero = Constant(0), One = Constant(1);
+  Ref Mantissa = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Value, 0);
+  Ref High = _VExtractToGPR(OpSize::i128Bit, OpSize::i64Bit, Value, 1);
+  Ref Exponent = _And(OpSize::i64Bit, High, Constant(0x7fff));
+  Ref Sign = _And(OpSize::i64Bit, High, Constant(0x8000));
+  Ref Shift = Sub(OpSize::i64Bit, Constant(0x403e), Exponent);
+  Ref Magnitude = _Lshr(OpSize::i64Bit, Mantissa, Shift);
+  Ref Equal = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, _Lshl(OpSize::i64Bit, Magnitude, Shift), Mantissa, One, Zero);
+  Ref Lower = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::UGE, Exponent, Constant(0x3fff), One, Zero);
+  Ref Upper = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::ULT, Exponent, Constant(0x403e), One, Zero);
+  Ref Limit = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, Exponent, Constant(0x403e), One, Zero);
+  Ref Negative = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, Sign, Zero, One, Zero);
+  Ref ExactLimit = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, Mantissa, Constant(0x8000000000000000ULL), One, Zero);
+  Limit = _And(OpSize::i64Bit, Limit, _And(OpSize::i64Bit, Negative, ExactLimit));
+  Ref Normal = _Lshr(OpSize::i64Bit, Mantissa, Constant(63));
+  Ref Valid = _And(OpSize::i64Bit, Equal, _And(OpSize::i64Bit, Lower, _And(OpSize::i64Bit, Normal, _Or(OpSize::i64Bit, Upper, Limit))));
+  Ref Integer = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::NEQ, Sign, Zero, Sub(OpSize::i64Bit, Zero, Magnitude), Magnitude);
+  _StoreContextGPRIndexed(Integer, _Lshl(OpSize::i32Bit, Top, Constant(1)), OpSize::i64Bit, offsetof(Core::CpuStateFrame, x87_exact_int), 8);
+  return _Or(OpSize::i32Bit, Mask, _Lshl(OpSize::i32Bit, Valid, Top));
+}
+
+// madeira-bcd x87-exact: added }
 void OpDispatchBuilder::SetX87FTW(Ref FTW) {
   _StackForceSlow(); // Invalidate x87 FTW register cache
+  if (FPState::X87ExactInt64()) { // madeira-bcd x87-exact: on
+    _StoreContextGPR(OpSize::i32Bit, Constant(0), offsetof(FEXCore::Core::CpuStateFrame, x87_exact_valid));
+  } // madeira-bcd x87-exact: end
 
   // For the output, we want a 1-bit for each pair not equal to 11 (Empty).
   static_assert(static_cast<uint8_t>(FPState::X87Tag::Empty) == 0b11);
@@ -67,11 +114,13 @@ void OpDispatchBuilder::FLD(OpcodeArgs, IR::OpSize Width) {
     ConvertedData = _F80CVTTo(Data, Width);
   }
   _PushStack(ConvertedData, Data, Width);
+  StoreX87FIP(Op);
 }
 
 // Float LoaD operation with memory operand
 void OpDispatchBuilder::FLDFromStack(OpcodeArgs) {
   _CopyPushStack(Op->OP & 7);
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::FBLD(OpcodeArgs) {
@@ -79,18 +128,21 @@ void OpDispatchBuilder::FBLD(OpcodeArgs) {
   Ref Data = LoadSourceFPR_WithOpSize(Op, Op->Src[0], OpSize::f80Bit, Op->Flags);
   Ref ConvertedData = _F80BCDLoad(Data);
   _PushStack(ConvertedData, Invalid(), OpSize::iInvalid);
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::FBSTP(OpcodeArgs) {
   Ref converted = _F80BCDStore(_ReadStackValue(0));
   StoreResultFPR_WithOpSize(Op, Op->Dest, converted, OpSize::f80Bit, OpSize::i8Bit);
   _PopStackDestroy();
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::FLD_Const(OpcodeArgs, NamedVectorConstant K) {
   // Update TOP
   Ref Data = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, K);
   _PushStack(Data, Data, OpSize::f80Bit);
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::FILD(OpcodeArgs) {
@@ -122,6 +174,7 @@ void OpDispatchBuilder::FILD(OpcodeArgs) {
 
   Ref ConvertedData = _VLoadTwoGPRs(shifted, upper);
   _PushStack(ConvertedData, Invalid(), OpSize::iInvalid);
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::FST(OpcodeArgs, IR::OpSize Width) {
@@ -135,6 +188,7 @@ void OpDispatchBuilder::FST(OpcodeArgs, IR::OpSize Width) {
   if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
     _PopStackDestroy();
   }
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::FSTToStack(OpcodeArgs) {
@@ -144,6 +198,7 @@ void OpDispatchBuilder::FSTToStack(OpcodeArgs) {
   if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
     _PopStackDestroy();
   }
+  StoreX87FIP(Op);
 }
 
 // Store integer to memory (possibly with truncation)
@@ -183,6 +238,7 @@ void OpDispatchBuilder::FIST(OpcodeArgs, bool Truncate) {
   if ((Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) != 0) {
     _PopStackDestroy();
   }
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::FADD(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispatchBuilder::OpResult ResInST0) {
@@ -197,6 +253,7 @@ void OpDispatchBuilder::FADD(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispa
     if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
       _PopStackDestroy();
     }
+    StoreX87FIP(Op);
     return;
   }
 
@@ -213,6 +270,7 @@ void OpDispatchBuilder::FADD(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispa
 
   // top of stack is at offset zero
   _F80AddValue(0, Arg);
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::FMUL(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispatchBuilder::OpResult ResInST0) {
@@ -227,6 +285,7 @@ void OpDispatchBuilder::FMUL(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispa
     if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
       _PopStackDestroy();
     }
+    StoreX87FIP(Op);
     return;
   }
 
@@ -247,6 +306,7 @@ void OpDispatchBuilder::FMUL(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispa
   if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
     _PopStackDestroy();
   }
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::FDIV(OpcodeArgs, IR::OpSize Width, bool Integer, bool Reverse, OpDispatchBuilder::OpResult ResInST0) {
@@ -264,6 +324,7 @@ void OpDispatchBuilder::FDIV(OpcodeArgs, IR::OpSize Width, bool Integer, bool Re
     if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
       _PopStackDestroy();
     }
+    StoreX87FIP(Op);
     return;
   }
 
@@ -288,6 +349,7 @@ void OpDispatchBuilder::FDIV(OpcodeArgs, IR::OpSize Width, bool Integer, bool Re
   if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
     _PopStackDestroy();
   }
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::FSUB(OpcodeArgs, IR::OpSize Width, bool Integer, bool Reverse, OpDispatchBuilder::OpResult ResInST0) {
@@ -305,6 +367,7 @@ void OpDispatchBuilder::FSUB(OpcodeArgs, IR::OpSize Width, bool Integer, bool Re
     if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
       _PopStackDestroy();
     }
+    StoreX87FIP(Op);
     return;
   }
 
@@ -329,6 +392,7 @@ void OpDispatchBuilder::FSUB(OpcodeArgs, IR::OpSize Width, bool Integer, bool Re
   if (Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) {
     _PopStackDestroy();
   }
+  StoreX87FIP(Op);
 }
 
 Ref OpDispatchBuilder::GetX87FTW_Helper() {
@@ -398,7 +462,8 @@ void OpDispatchBuilder::X87FNSTENV(OpcodeArgs) {
 
   {
     // Instruction Offset
-    _StoreMemGPR(Size, ZeroConst, Mem, Constant(IR::OpSizeToSize(Size) * 3), Size, MemOffsetType::SXTX, 1);
+    auto FIP = _LoadContextGPR(OpSize::i64Bit, offsetof(FEXCore::Core::CPUState, FIP));
+    _StoreMemGPR(Size, FIP, Mem, Constant(IR::OpSizeToSize(Size) * 3), Size, MemOffsetType::SXTX, 1);
   }
 
   {
@@ -496,7 +561,8 @@ void OpDispatchBuilder::X87FNSAVE(OpcodeArgs) {
 
   {
     // Instruction Offset
-    _StoreMemGPR(Size, ZeroConst, Mem, Constant(IR::OpSizeToSize(Size) * 3), Size, MemOffsetType::SXTX, 1);
+    auto FIP = _LoadContextGPR(OpSize::i64Bit, offsetof(FEXCore::Core::CPUState, FIP));
+    _StoreMemGPR(Size, FIP, Mem, Constant(IR::OpSizeToSize(Size) * 3), Size, MemOffsetType::SXTX, 1);
   }
 
   {
@@ -519,7 +585,11 @@ void OpDispatchBuilder::X87FNSAVE(OpcodeArgs) {
   for (int i = 0; i < 7; ++i) {
     Ref data = _LoadContextFPRIndexed(Top, LoadSize, MMBaseOffset(), IR::OpSizeToSize(OpSize::i128Bit));
     if (ReducedPrecisionMode) {
-      data = _F80CVTTo(data, OpSize::i64Bit);
+      if (FPState::X87ExactInt64()) { // madeira-bcd x87-exact: on
+        data = SaveReducedX87Value(Top, data);
+      } else { // madeira-bcd x87-exact: off
+        data = _F80CVTTo(data, OpSize::i64Bit);
+      } // madeira-bcd x87-exact: end
     }
     _StoreMemFPR(OpSize::i128Bit, data, Mem, Constant((IR::OpSizeToSize(Size) * 7) + (10 * i)), OpSize::i8Bit, MemOffsetType::SXTX, 1);
     Top = _And(OpSize::i32Bit, Add(OpSize::i32Bit, Top, 1), SevenConst);
@@ -528,7 +598,11 @@ void OpDispatchBuilder::X87FNSAVE(OpcodeArgs) {
   // The final st(7) needs a bit of special handling here
   Ref data = _LoadContextFPRIndexed(Top, LoadSize, MMBaseOffset(), IR::OpSizeToSize(OpSize::i128Bit));
   if (ReducedPrecisionMode) {
-    data = _F80CVTTo(data, OpSize::i64Bit);
+    if (FPState::X87ExactInt64()) { // madeira-bcd x87-exact: on
+      data = SaveReducedX87Value(Top, data);
+    } else { // madeira-bcd x87-exact: off
+      data = _F80CVTTo(data, OpSize::i64Bit);
+    } // madeira-bcd x87-exact: end
   }
   // ST7 broken in to two parts
   // Lower 64bits [63:0]
@@ -566,16 +640,29 @@ void OpDispatchBuilder::X87FRSTOR(OpcodeArgs) {
     SetX87FTW(_LoadMemGPR(Size, Mem, Constant(IR::OpSizeToSize(Size) * 2), Size, MemOffsetType::SXTX, 1));
   }
 
+  {
+    // FIP
+    auto FIP = _LoadMemGPR(Size, Mem, Constant(IR::OpSizeToSize(Size) * 3), Size, MemOffsetType::SXTX, 1);
+    _StoreContextGPR(OpSize::i64Bit, FIP, offsetof(FEXCore::Core::CPUState, FIP));
+  }
+
   auto SevenConst = Constant(7);
   auto low = Constant(~0ULL);
   auto high = Constant(0xFFFF);
   Ref Mask = _VLoadTwoGPRs(low, high);
   const auto StoreSize = ReducedPrecisionMode ? OpSize::i64Bit : OpSize::i128Bit;
+  Ref ExactMask {}; // madeira-bcd x87-exact: added
+  if (FPState::X87ExactInt64()) { // madeira-bcd x87-exact: on
+    ExactMask = Constant(0);
+  } // madeira-bcd x87-exact: end
   for (int i = 0; i < 7; ++i) {
     Ref Reg = _LoadMemFPR(OpSize::i128Bit, Mem, Constant((IR::OpSizeToSize(Size) * 7) + (10 * i)), OpSize::i8Bit, MemOffsetType::SXTX, 1);
     // Mask off the top bits
     Reg = _VAnd(OpSize::i128Bit, Reg, Mask);
     if (ReducedPrecisionMode) {
+      if (FPState::X87ExactInt64()) { // madeira-bcd x87-exact: on
+        ExactMask = RestoreReducedX87Value(Top, Reg, ExactMask);
+      } // madeira-bcd x87-exact: end
       // Convert to double precision
       Reg = _F80CVT(OpSize::i64Bit, Reg);
     }
@@ -592,7 +679,13 @@ void OpDispatchBuilder::X87FRSTOR(OpcodeArgs) {
   Ref RegHigh = _LoadMemFPR(OpSize::i16Bit, Mem, Constant((IR::OpSizeToSize(Size) * 7) + (10 * 7) + 8), OpSize::i8Bit, MemOffsetType::SXTX, 1);
   Reg = _VInsElement(OpSize::i128Bit, OpSize::i16Bit, 4, 0, Reg, RegHigh);
   if (ReducedPrecisionMode) {
+    if (FPState::X87ExactInt64()) { // madeira-bcd x87-exact: on
+      ExactMask = RestoreReducedX87Value(Top, Reg, ExactMask);
+    } // madeira-bcd x87-exact: end
     Reg = _F80CVT(OpSize::i64Bit, Reg); // Convert to double precision
+    if (FPState::X87ExactInt64()) { // madeira-bcd x87-exact: on
+      _StoreContextGPR(OpSize::i32Bit, ExactMask, offsetof(Core::CpuStateFrame, x87_exact_valid));
+    } // madeira-bcd x87-exact: end
   }
   _StoreContextFPRIndexed(Reg, Top, StoreSize, MMBaseOffset(), IR::OpSizeToSize(OpSize::i128Bit));
 }
@@ -619,6 +712,7 @@ void OpDispatchBuilder::FXCH(OpcodeArgs) {
     _F80StackXchange(Offset);
   }
   SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::X87FYL2X(OpcodeArgs, bool IsFYL2XP1) {
@@ -627,6 +721,7 @@ void OpDispatchBuilder::X87FYL2X(OpcodeArgs, bool IsFYL2XP1) {
   } else {
     _F80FYL2XStack();
   }
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDispatchBuilder::FCOMIFlags WhichFlags, bool PopTwice) {
@@ -691,6 +786,7 @@ void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDisp
   } else if ((Op->TableInfo->Flags & X86Tables::InstFlags::FLAGS_POP) != 0) {
     _PopStackDestroy();
   }
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::FTST(OpcodeArgs) {
@@ -710,6 +806,7 @@ void OpDispatchBuilder::FTST(OpcodeArgs) {
   // Set Invalid Operation flag when unordered (NaN comparison)
   // The x87 exception flags are sticky. Preserve earlier result
   SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(_Or(OpSize::i32Bit, GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC), HostFlag_Unordered));
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::X87OpHelper(OpcodeArgs, FEXCore::IR::IROps IROp, bool ZeroC2) {
@@ -717,6 +814,7 @@ void OpDispatchBuilder::X87OpHelper(OpcodeArgs, FEXCore::IR::IROps IROp, bool Ze
   if (ZeroC2) {
     SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(Constant(0));
   }
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::X87ModifySTP(OpcodeArgs, bool Inc) {
@@ -728,6 +826,7 @@ void OpDispatchBuilder::X87ModifySTP(OpcodeArgs, bool Inc) {
 
   // C1 set to 0
   SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
+  StoreX87FIP(Op);
 }
 
 // Operations dealing with loading and storing environment pieces
@@ -809,15 +908,20 @@ void OpDispatchBuilder::FNINIT(OpcodeArgs) {
   SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(Zero);
   SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(Zero);
   SetRFLAG<FEXCore::X86State::X87FLAG_IE_LOC>(Zero);
+
+  // fninit resets the FIP.
+  _StoreContextGPR(OpSize::i64Bit, _Constant(0), offsetof(FEXCore::Core::CPUState, FIP));
 }
 
 void OpDispatchBuilder::X87FFREE(OpcodeArgs) {
   _InvalidateStack(Op->OP & 7);
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::X87EMMS(OpcodeArgs) {
   // Tags all get set to 0b11
   _InvalidateStack(0xff);
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::X87FCMOV(OpcodeArgs) {
@@ -856,6 +960,7 @@ void OpDispatchBuilder::X87FCMOV(OpcodeArgs) {
 
   Ref VecCond = _VDupFromGPR(OpSize::i128Bit, OpSize::i64Bit, SelectCC0All1(CC));
   _F80VBSLStack(OpSize::i128Bit, VecCond, Op->OP & 7, 0);
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::X87FXAM(OpcodeArgs) {
@@ -960,6 +1065,7 @@ void OpDispatchBuilder::X87FXAM(OpcodeArgs) {
   SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(C0);
   SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(C2);
   SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(C3);
+  StoreX87FIP(Op);
 }
 
 void OpDispatchBuilder::X87FXTRACT(OpcodeArgs) {
@@ -970,6 +1076,11 @@ void OpDispatchBuilder::X87FXTRACT(OpcodeArgs) {
   auto Sig = _F80XTRACT_SIG(Top);
   _PushStack(Exp, Invalid(), OpSize::iInvalid);
   _PushStack(Sig, Invalid(), OpSize::iInvalid);
+  StoreX87FIP(Op);
+}
+
+void OpDispatchBuilder::X87NOP(OpcodeArgs) {
+  StoreX87FIP(Op);
 }
 
 } // namespace FEXCore::IR

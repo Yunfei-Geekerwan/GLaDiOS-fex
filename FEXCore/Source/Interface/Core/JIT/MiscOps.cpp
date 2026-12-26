@@ -5,8 +5,13 @@ tags: backend|arm64
 $end_info$
 */
 
-#ifndef _WIN32
+#if defined(__linux__)
 #include <syscall.h>
+#elif defined(__APPLE__)
+// Linux ARM64 syscall numbers used in emitted code (not host syscalls)
+#ifndef SYS_getcpu
+#define SYS_getcpu 168
+#endif
 #endif
 
 #include "Interface/Context/Context.h"
@@ -68,32 +73,22 @@ DEF_OP(Break) {
     .TrapNo = Op->Reason.TrapNumber,
     .si_code = Op->Reason.si_code,
     .err_code = Op->Reason.ErrorRegister,
+    .FaultAddress = 0, // Comes from SSA argument.
   };
 
   uint64_t Constant {};
-  memcpy(&Constant, &State, sizeof(State));
+  memcpy(&Constant, &State, sizeof(uint64_t));
 
-  LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Constant);
+  LoadConstant(ARMEmitter::Size::i64Bit, TMP1, static_cast<uint64_t>(Constant));
+
+  auto FaultGPR = GetZeroableReg(Op->FaultAddress);
+
+  // Can't use stp, offset is too large.
   str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData));
+  str(FaultGPR.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, SynchronousFaultData) + 8);
 
-  switch (Op->Reason.Signal) {
-  case Core::FAULT_SIGILL:
-    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGILL));
-    br(TMP1);
-    break;
-  case Core::FAULT_SIGTRAP:
-    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGTRAP));
-    br(TMP1);
-    break;
-  case Core::FAULT_SIGSEGV:
-    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGSEGV));
-    br(TMP1);
-    break;
-  default:
-    ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SIGTRAP));
-    br(TMP1);
-    break;
-  }
+  ldr(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSignal_SynchronousFault));
+  br(TMP1);
 }
 
 DEF_OP(GetRoundingMode) {
@@ -309,7 +304,8 @@ DEF_OP(ProcessorID) {
 DEF_OP(RDRAND) {
   auto Op = IROp->C<IR::IROp_RDRAND>();
 
-  if (CTX->HostFeatures.SupportsRAND) {
+  // Workaround for RNDRRS errata on Oryon cores.
+  if (CTX->HostFeatures.SupportsRAND || (!Op->GetReseeded && CTX->HostFeatures.ErrataRNDRRSBroken)) {
     mrs(GetReg(Node), Op->GetReseeded ? ARMEmitter::SystemRegister::RNDRRS : ARMEmitter::SystemRegister::RNDR);
     return;
   }
@@ -366,7 +362,15 @@ DEF_OP(MonoBackpatcherWrite) {
   }
 
 #ifdef ARCHITECTURE_arm64ec
+#ifdef FEX_IOS_HOST
+  // iOS x18 quirk: TEB read via TPIDRRO_EL0+TSD slot 275.
+  mrs(TMP2, ARMEmitter::SystemRegister::TPIDRRO_EL0);
+  and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, ~7ULL);
+  ldr(TMP2, TMP2, IosTebTsdOffset);
+  ldr(TMP2, TMP2, TEB_CPU_AREA_OFFSET);
+#else
   ldr(TMP2, ARMEmitter::XReg::x18, TEB_CPU_AREA_OFFSET);
+#endif
   LoadConstant(ARMEmitter::Size::i32Bit, TMP1, 1);
   strb(TMP1.W(), TMP2, CPU_AREA_IN_SYSCALL_CALLBACK_OFFSET);
 #endif

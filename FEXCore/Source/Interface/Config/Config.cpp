@@ -18,6 +18,7 @@
 #include <FEXHeaderUtils/Filesystem.h>
 
 #include <array>
+#include <charconv>
 #include <cstdlib>
 #include <optional>
 #include <stddef.h>
@@ -128,7 +129,16 @@ fextl::string GetApplicationConfig(const std::string_view Program, bool Global) 
   return fextl::fmt::format("{}{}.json", ConfigFile, Program);
 }
 
-static fextl::map<FEXCore::Config::LayerType, fextl::unique_ptr<FEXCore::Config::Layer>> ConfigLayers;
+/* iOS-Madeira: function-local-static so the map is constructed on first
+ * access regardless of whether the C++ static-init chain ran. The
+ * arm64ec-w64-mingw32 build appears to skip global static ctors when
+ * the DLL's DllMain doesn't call _CRT_INIT, leading to a zero-initialized
+ * (broken) tree header. */
+static auto& GetConfigLayers() {
+    static fextl::map<FEXCore::Config::LayerType, fextl::unique_ptr<FEXCore::Config::Layer>> ConfigLayers;
+    return ConfigLayers;
+}
+#define ConfigLayers GetConfigLayers()
 class MetaLayer;
 static FEXCore::Config::MetaLayer* Meta {};
 
@@ -251,9 +261,31 @@ void MetaLayer::MergeConfigMap(const LayerOptions& Options) {
   }
 }
 
+/* iOS-Madeira bisect tags. NtTerminateProcess + __declspec are ntdll/MS-only,
+ * so they're available on the ARM64EC PE (llvm-mingw) build but not the native
+ * iOS-host build (Apple clang has no __declspec / no ntdll). No-op there. */
+#if defined(_WIN32)
+extern "C" __declspec(dllimport) long __stdcall NtTerminateProcess(void *hProcess, long ExitStatus);
+#define INIT_TAG_EXIT(id) NtTerminateProcess((void*)-1, (long)(0xCC700000 | (id)))
+#else
+#define INIT_TAG_EXIT(id) ((void)0)
+#endif
+
 void Initialize() {
   AddLayer(fextl::make_unique<MetaLayer>(FEXCore::Config::LayerType::LAYER_TOP));
-  Meta = dynamic_cast<MetaLayer*>(ConfigLayers.begin()->second.get());
+  /* iOS-Madeira: avoid dynamic_cast — RTTI for cross-DLL types under
+   * arm64ec-w64-mingw32 returns NULL. We just inserted MetaLayer above
+   * so static_cast is safe. */
+  Meta = static_cast<MetaLayer*>(ConfigLayers.begin()->second.get());
+  if (ConfigLayers.empty()) INIT_TAG_EXIT(0x0012);
+  auto it = ConfigLayers.begin();
+  if (it == ConfigLayers.end()) INIT_TAG_EXIT(0x0013);
+  if (!it->second) INIT_TAG_EXIT(0x0014);
+  /* iOS-Madeira: static_cast — see comment above. */
+  Meta = static_cast<MetaLayer*>(it->second.get());
+  if (!Meta) INIT_TAG_EXIT(0x0015);
+  /* tag 0x1F — Initialize completed. To confirm we got here, uncomment: */
+  /* INIT_TAG_EXIT(0x001F); */
 }
 
 void Shutdown() {
@@ -556,6 +588,38 @@ fextl::string SerializeForCache() {
 FEX_DEFAULT_VISIBILITY bool CheckConfigMatches(std::string_view Config) {
   // Serialize current config and just check if it matches.
   return SerializeForCache() == Config;
+}
+
+std::optional<fextl::string> EnumParser(std::span<const StringEnumPairType> EnumPairs, const std::string_view View) {
+  uint64_t EnumMask {};
+  auto Results = std::from_chars(View.data(), View.data() + View.size(), EnumMask);
+  if (Results.ec == std::errc()) {
+    // If the data is a valid number, just pass it through.
+    return std::nullopt;
+  }
+
+  auto Begin = 0;
+  auto End = View.find_first_of(',');
+  std::string_view Option = View.substr(Begin, End);
+  while (Option.size() != 0) {
+    auto EnumValue =
+      std::find_if(EnumPairs.begin(), EnumPairs.end(), [Option](const StringEnumPairType& Value) -> bool { return Value.first == Option; });
+
+    if (EnumValue == EnumPairs.end()) {
+      LogMan::Msg::IFmt("Skipping Unknown option: {}", Option);
+    } else {
+      EnumMask |= EnumValue->second;
+    }
+
+    if (End == std::string::npos) {
+      break;
+    }
+    Begin = End + 1;
+    End = View.find_first_of(',', Begin);
+    Option = View.substr(Begin, End - Begin);
+  }
+
+  return fextl::fmt::format("{}", EnumMask);
 }
 
 } // namespace FEXCore::Config

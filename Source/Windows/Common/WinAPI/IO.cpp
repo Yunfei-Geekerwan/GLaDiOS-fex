@@ -159,17 +159,49 @@ DLLEXPORT_FUNC(WINBOOL, WriteFile,
 }
 
 DLLEXPORT_FUNC(HANDLE, GetStdHandle, (DWORD nStdHandle)) {
-  UNIMPLEMENTED();
+  auto* Params = reinterpret_cast<RTL_USER_PROCESS_PARAMETERS64*>(NtCurrentTeb()->ProcessEnvironmentBlock->ProcessParameters);
+  switch (nStdHandle) {
+  case STD_INPUT_HANDLE: return reinterpret_cast<HANDLE>(Params->hStdInput);
+  case STD_OUTPUT_HANDLE: return reinterpret_cast<HANDLE>(Params->hStdOutput);
+  case STD_ERROR_HANDLE: return reinterpret_cast<HANDLE>(Params->hStdError);
+  default:
+    SetLastError(ERROR_INVALID_HANDLE);
+    return INVALID_HANDLE_VALUE;
+  }
 }
 
 DLLEXPORT_FUNC(WINBOOL, WriteConsoleA,
                (HANDLE hConsoleOutput, CONST void* lpBuffer, DWORD nNumberOfCharsToWrite, LPDWORD lpNumberOfCharsWritten, void* lpReserved)) {
-  UNIMPLEMENTED();
+  IO_STATUS_BLOCK IOSB;
+  NTSTATUS Status = NtWriteFile(hConsoleOutput, nullptr, nullptr, nullptr, &IOSB, lpBuffer, nNumberOfCharsToWrite, nullptr, nullptr);
+  if (lpNumberOfCharsWritten) {
+    *lpNumberOfCharsWritten = static_cast<DWORD>(IOSB.Information);
+  }
+  return WinAPIReturn(Status);
 }
+
+extern "C" NTSTATUS NTAPI RtlUnicodeToUTF8N(char* dst, ULONG dstlen, ULONG* reslen, const WCHAR* src, ULONG srclen);
 
 DLLEXPORT_FUNC(WINBOOL, WriteConsoleW,
                (HANDLE hConsoleOutput, CONST void* lpBuffer, DWORD nNumberOfCharsToWrite, LPDWORD lpNumberOfCharsWritten, void* lpReserved)) {
-  UNIMPLEMENTED();
+  ULONG utf8_len = 0;
+  RtlUnicodeToUTF8N(nullptr, 0, &utf8_len, static_cast<const WCHAR*>(lpBuffer), nNumberOfCharsToWrite * sizeof(WCHAR));
+  if (utf8_len == 0) {
+    if (lpNumberOfCharsWritten) *lpNumberOfCharsWritten = 0;
+    return TRUE;
+  }
+  auto* utf8 = static_cast<char*>(RtlAllocateHeap(GetProcessHeap(), 0, utf8_len));
+  if (!utf8) return FALSE;
+  ULONG written = 0;
+  RtlUnicodeToUTF8N(utf8, utf8_len, &written, static_cast<const WCHAR*>(lpBuffer), nNumberOfCharsToWrite * sizeof(WCHAR));
+
+  IO_STATUS_BLOCK IOSB;
+  NTSTATUS Status = NtWriteFile(hConsoleOutput, nullptr, nullptr, nullptr, &IOSB, utf8, written, nullptr, nullptr);
+  RtlFreeHeap(GetProcessHeap(), 0, utf8);
+  if (lpNumberOfCharsWritten) {
+    *lpNumberOfCharsWritten = nNumberOfCharsToWrite;
+  }
+  return WinAPIReturn(Status);
 }
 
 DLLEXPORT_FUNC(WINBOOL, GetFileSizeEx, (HANDLE hFile, PLARGE_INTEGER lpFileSize)) {
@@ -348,11 +380,15 @@ DLLEXPORT_FUNC(WINBOOL, SetEndOfFile, (HANDLE hFile)) {
 }
 
 DLLEXPORT_FUNC(DWORD, GetFileAttributesA, (LPCSTR lpFileName)) {
-  UNIMPLEMENTED();
+  /* iOS-Madeira stub: pretend the file doesn't exist so FEX's config-file
+   * lookups (FEX::Config::LoadConfig etc.) skip cleanly. */
+  SetLastError(ERROR_FILE_NOT_FOUND);
+  return INVALID_FILE_ATTRIBUTES;
 }
 
 DLLEXPORT_FUNC(DWORD, GetFileAttributesW, (LPCWSTR lpFileName)) {
-  UNIMPLEMENTED();
+  SetLastError(ERROR_FILE_NOT_FOUND);
+  return INVALID_FILE_ATTRIBUTES;
 }
 
 DLLEXPORT_FUNC(WINBOOL, SetFileAttributesA, (LPCSTR lpFileName, DWORD dwFileAttributes)) {

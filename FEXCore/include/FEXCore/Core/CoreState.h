@@ -71,6 +71,12 @@ static_assert(std::is_standard_layout_v<NonAtomicRefCounter<uint64_t>>, "Needs t
 static_assert(std::is_trivially_copyable_v<NonAtomicRefCounter<uint64_t>>, "needs to be trivially copyable");
 static_assert(sizeof(NonAtomicRefCounter<uint64_t>) == sizeof(uint64_t), "Needs to be correct size");
 
+// Flags about the core state that the JIT can query.
+enum class CoreFlagsEnum : uint64_t {
+  CPUID_ENABLED = (1ULL << 0),
+};
+FEX_DEF_NUM_OPS(CoreFlagsEnum)
+
 struct alignas(64) CPUState {
   // Allows more efficient handling of the register
   // file in the event AVX is not supported.
@@ -107,7 +113,11 @@ struct alignas(64) CPUState {
   uint64_t L1Pointer {};
   uint64_t L1Mask {};
   uint64_t callret_sp {};
-  uint64_t _pad1 {};
+  // iOS-Madeira 2026-05-18: callret_sp_base = Thread->CallRetStackBase, mirrored
+  // here so JIT code can emit inline bounds checks against it. Initialized by
+  // CallRetStack::InitializeThread alongside callret_sp. Repurposes _pad1
+  // (same offset, same size — was alignment padding).
+  uint64_t callret_sp_base {};
 
   // Cacheline: 1,2,3,4
   // The high 128-bits of AVX registers when not being emulated by SVE256.
@@ -188,10 +198,43 @@ struct alignas(64) CPUState {
     GDT->Limit1 = Limit >> 16;
   }
 
+  static bool IsInstructionBPEnabled(unsigned BPIndex, uint64_t Dr7) {
+    LOGMAN_THROW_A_FMT(BPIndex < NUM_DEBUG_ADDRESSES, "Too large of an index");
+
+    // If the GE/LE flags and Transaction type is instruction then it is enabled.
+    uint64_t GELEEnabledMask = 0b11ULL << (2 * BPIndex);
+    uint64_t TransactionTypeMask = 0b11ULL << (16 + (4 * BPIndex));
+    return (Dr7 & GELEEnabledMask) && (Dr7 & TransactionTypeMask) == 0;
+  };
+
+  static size_t BreakpointSize(unsigned BPIndex, uint64_t Dr7) {
+    LOGMAN_THROW_A_FMT(BPIndex < NUM_DEBUG_ADDRESSES, "Too large of an index");
+
+    switch ((Dr7 >> (18 + (4 * BPIndex))) & 0b11) {
+    case 0: return 1;
+    case 1: return 2;
+    case 2: return 8;
+    case 3: return 4;
+    default: FEX_UNREACHABLE;
+    }
+  }
+
   uint16_t FCW {0x37F};
   uint8_t AbridgedFTW {};
 
   uint8_t _pad2[5];
+  uint64_t FIP {};
+
+  // Debug registers 0-3 are addresses.
+  static constexpr size_t NUM_DEBUG_ADDRESSES = 4;
+  uint64_t Dr[NUM_DEBUG_ADDRESSES] {};
+  // Debug register 6 is a status return register.
+  uint64_t Dr6 {};
+  // Debug register 7 is the control register.
+  uint64_t Dr7 {};
+  // BCD iOS: the old padding holds callret_sp_base. Keep the AVX and XMM offsets intact.
+  CoreFlagsEnum CoreFlags {CoreFlagsEnum::CPUID_ENABLED};
+
   // PF/AF are statically mapped as-if they were r16/r17 (which do not exist in
   // x86 otherwise). This allows a straightforward mapping for SRA.
   static constexpr uint8_t PF_AS_GREG = 16;
@@ -247,7 +290,6 @@ struct alignas(64) CPUState {
   // Follows encoding of the TI bit in segment selector encoding.
   constexpr static uint32_t SEGMENT_ARRAY_INDEX_GDT = 0;
   constexpr static uint32_t SEGMENT_ARRAY_INDEX_LDT = 1;
-  Core::CPUState::gdt_segment private_gdt[32] {};
 };
 static_assert(std::is_trivially_copyable_v<CPUState>, "Needs to be trivial");
 static_assert(std::is_standard_layout_v<CPUState>, "This needs to be standard layout");
@@ -348,13 +390,17 @@ struct JITPointers {
   uint64_t SyscallHandlerFunc {};
   uint64_t ExitFunctionLink {};
   uint64_t MonoBackpatcherWrite {};
-  uint64_t LUDIV {};
-  uint64_t LDIV {};
   uint64_t RDRANDFallback {};
   uint64_t ThunkCallbackRet {};
 
+  /**
+   * @name Frontend handler pointers.
+   * @{ */
   // Handles returning/calling ARM64EC code from the JIT, expects the target PC in TMP3
   uint64_t ExitFunctionEC {};
+  // Handles a synchronous exception without faulting to jump in to the handler. Frontend specific.
+  uint64_t SynchronousExceptionHandler {};
+  /**  @} */
 
   FallbackABIInfo FallbackHandlerPointers[FallbackHandlerIndex::OPINDEX_MAX];
   uint64_t NamedVectorConstantPointers[FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CONST_POOL_MAX];
@@ -372,15 +418,12 @@ struct JITPointers {
   uint64_t ThreadStopHandlerSpillSRA {};
   uint64_t ThreadPauseHandlerSpillSRA {};
   uint64_t ThreadDispatchSyscallHandler {};
+  uint64_t ThreadDispatchCPUIDHandler {};
   uint64_t ThreadDispatchRemoveCodeEntry {};
-  uint64_t GuestSignal_SIGILL {};
-  uint64_t GuestSignal_SIGTRAP {};
-  uint64_t GuestSignal_SIGSEGV {};
+  uint64_t GuestSignal_SynchronousFault {};
   uint64_t SignalReturnHandler {};
   uint64_t SignalReturnHandlerRT {};
   uint64_t L2Pointer {};
-  uint64_t LUDIVHandler {};
-  uint64_t LDIVHandler {};
   uint64_t F64SinHandler {};
   uint64_t F64CosHandler {};
   uint64_t F64TanHandler {};
@@ -417,34 +460,137 @@ struct CpuStateFrame {
    */
   uint64_t InSyscallInfo {};
 
-  uint32_t SignalHandlerRefCounter {};
-
-  struct alignas(8) SynchronousFaultDataStruct {
+  struct SynchronousFaultDataStruct {
     bool FaultToTopAndGeneratedException {};
     uint8_t Signal;
     uint8_t TrapNo;
     uint8_t si_code;
     uint16_t err_code;
     uint16_t _pad : 16;
+    // Fault address can be different from the FaultRIP so need to distinguish.
+    uint64_t FaultAddress;
   } SynchronousFaultData;
+
+  uint32_t SignalHandlerRefCounter {};
 
   InternalThreadState* Thread;
 
-#ifdef _WIN32
+#if defined(_WIN32) || (defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec))
+  // FEX_IOS_HOST on a native test compiler also models the PE frame layout.
   // Set by the kernel on ARM64EC whenever the JIT should cooperatively suspend running guest code.
   uint32_t SuspendDoorbell {};
 #endif
 
   // Pointers that the JIT needs to load to remove relocations
   JITPointers Pointers;
+
+  /* iOS-Madeira ml299 (task #52): witness slot for the EnterEC State.rip store.
+   *
+   * Three code paths write State.rip -- BranchOps' L1-miss store, the JITCallback store, and
+   * AbsoluteLoopTopAddressEnterEC's `str(EC_CALL_CHECKER_PC_REG, State.rip)`. ml298 gathered strong
+   * circumstantial evidence for the third (the leaked value is a host PC 0x12b4 into the CURRENT
+   * JIT block, i.e. shaped like a return address, and is in no guest GPR) but never OBSERVED the
+   * store, and upstream's own logic implies EnterEC targets should be guest RIPs -- so the
+   * attribution is still an inference. Three theories have already had to be retracted on this bug
+   * by reasoning past the evidence.
+   *
+   * EnterEC additionally mirrors the value here, so the bogus-RIP probe can compare and say
+   * outright whether EnterEC wrote the value it later choked on. Appended AFTER Pointers so every
+   * offset the ntdll-side probes hardcode (all inside State) is unchanged. */
+  uint64_t IosLastEnterECRip {};
+
+  /* iOS-Madeira ml302 (task #51): second witness, completing the 3-way discriminator.
+   *
+   * ml301 ran with the corrected (narrow) gate and produced exactly one hit -- the host-heap
+   * variant, GuestRIP=0x7e600f0080 -- with the verdict NOT EnterEC (IosLastEnterECRip=0x73899eb34a,
+   * a legitimate guest address, so EnterEC was behaving). That eliminates EnterEC for #51 and
+   * leaves two writers: BranchOps' L1-miss `str(RipReg, State.rip)` and the JITCallback prologue's
+   * `str(x1, State.rip)`.
+   *
+   * JITCallback mirrors its RIP argument here, so the three cases separate cleanly:
+   *   IosLastEnterECRip   == GuestRIP -> EnterEC
+   *   IosLastCallbackRip  == GuestRIP -> JITCallback (a host->guest callback given a host address)
+   *   neither                          -> BranchOps' L1-miss store, by elimination
+   * Appended after IosLastEnterECRip, still past Pointers, so no hardcoded offset moves. */
+  uint64_t IosLastCallbackRip {};
+
+  /* iOS-Madeira ml303 (task #51): HOW did control reach CallbackPtr at all?
+   *
+   * ml302 proved via IosLastCallbackRip that the JITCallback prologue's str(x1, State.rip) is what
+   * writes the bad value. But on ARM64EC that code should be UNREACHABLE: ExecuteJITCallback is only
+   * invoked from ContextImpl::HandleCallback, whose sole caller is LinuxEmulation/Thunks.cpp (not
+   * built for this target), and the emitted code immediately preceding CallbackPtr ends in hlt(0),
+   * so it cannot be entered by fall-through either.
+   *
+   * So something BRANCHES there. Capturing x30 on entry names the branch site: if the entry came
+   * from a blr, LR points just past it, and [disp-addrs] plus the pool/module maps can attribute it
+   * offline. That makes the real bug "the dispatcher is being entered at the wrong address", of
+   * which the State.rip corruption is only the visible consequence. */
+  uint64_t IosLastCallbackLR {};
+
+  /* madeira-bcd: guest branch history v1. Appended after all existing fields;
+   * no implicit TLS, and no architectural or prebuilt ntdll offsets move. */
+  struct IosGuestBranchHistoryType {
+    uint64_t Magic {0x314744454742444dULL};
+    uint64_t Serial {};
+    struct Edge { uint64_t Source, Target, Block, Hint; } Edges[8] {};
+  } IosGuestBranchHistory {};
+
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  // PEB->EcCodeBitMap for the dispatcher's EC code check, stored by the frontend at thread init. The
+  // pointer does not change once the first ARM64EC image is mapped, before any thread enters the JIT.
+  uint64_t IosEcCodeBitMap {};
+#endif
+
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+  // Read by ExitFunctionECJit in ARM64EC/Module.S at fixed offsets (checked in ARM64EC/Module.cpp): this
+  // thread's ChpeV2CpuAreaInfo, its x64 -> ARM64EC calls not yet added to IosXpFex, and the alias table
+  // entry its last translation used.
+  uint64_t IosCpuArea {};
+  uint64_t IosXpCallCount {};
+  uint64_t IosAliasHint {};
+#endif
+  // madeira-bcd x87-exact: added {
+
+  /* madeira-bcd x87-exact (env MADEIRA_FEX_X87_EXACT_INT64=1, default off; FEXCore::FPState::X87ExactInt64): reduced-precision
+   * x87 keeps the 64-bit integer of a FILD m64 beside the double it became, so that a FISTP m64 of the unchanged value stores
+   * it exactly (x87_exact_int[physical slot][0]; bit <physical slot> of x87_exact_valid says the integer is the slot's value).
+   * Madeira's fork keeps these two at the end of CPUState, which moves every member of this frame after State by 192 bytes
+   * (the JIT pointer table, the offsets ARM64EC/Module.S reads). Here they are appended after all existing fields instead:
+   * no offset of CPUState or of this frame moves, so with the switch off the JIT emits what it emitted before. They are read
+   * and written only with the switch on.
+   * shortcut: ARM64EC context conversions lose provenance, upgrade when they preserve full x87 values.
+   * Kept separate from ARM64EC's mm state. */
+  alignas(16) uint64_t x87_exact_int[8][2] {};
+  uint32_t x87_exact_valid {};
+  // madeira-bcd x87-exact: added }
 };
+// madeira-bcd x87-exact: added {
+// The JIT addresses both from STATE (LoadContext / StoreContext immediates; a release build does not check the range): a
+// 32-bit access reaches 16380, a 64-bit one 32760.
+static_assert(offsetof(CpuStateFrame, State) == 0, "STATE is the frame and the CPU state");
+static_assert(offsetof(CpuStateFrame, x87_exact_valid) % 4 == 0 && offsetof(CpuStateFrame, x87_exact_valid) <= 16380,
+              "x87_exact_valid must be in LoadContext's 32-bit immediate range");
+static_assert(offsetof(CpuStateFrame, x87_exact_int) % 16 == 0 &&
+                offsetof(CpuStateFrame, x87_exact_int) + sizeof(CpuStateFrame::x87_exact_int) <= 32760,
+              "x87_exact_int must be in the 64-bit immediate range");
+// madeira-bcd x87-exact: added }
+
+#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+extern uint32_t IosGuestBranchTraceEnabled;
+static_assert(sizeof(CpuStateFrame::IosGuestBranchHistoryType) == 272);
+static_assert(offsetof(CpuStateFrame, IosGuestBranchHistory) % 8 == 0);
+static_assert(offsetof(CpuStateFrame, IosGuestBranchHistory) + 272 <= 32760);
+static_assert(offsetof(CpuStateFrame, IosEcCodeBitMap) % 8 == 0 && offsetof(CpuStateFrame, IosEcCodeBitMap) <= 32760,
+              "IosEcCodeBitMap is loaded with a scaled LDR");
+#endif
 static_assert(offsetof(CpuStateFrame, State) == 0, "CPUState must be first member in CpuStateFrame");
 static_assert(offsetof(CpuStateFrame, Pointers) % 8 == 0, "JITPointers need to be aligned to 8 bytes");
 static_assert(offsetof(CpuStateFrame, Pointers) + sizeof(CpuStateFrame::Pointers) <= 32760, "JITPointers maximum pointer needs to be less "
                                                                                             "than architecture maximum 32768");
 
 static_assert(std::is_standard_layout<CpuStateFrame>::value, "This needs to be standard layout");
-static_assert(sizeof(CpuStateFrame::SynchronousFaultData) == 8, "This needs to be 8 bytes");
+static_assert(sizeof(CpuStateFrame::SynchronousFaultData) == 16, "This needs to be 16 bytes");
 static_assert(alignof(CpuStateFrame::SynchronousFaultDataStruct) == 8, "This needs to be 8 bytes");
 static_assert(offsetof(CpuStateFrame, SynchronousFaultData) % 8 == 0, "This needs to be aligned");
 } // namespace FEXCore::Core
