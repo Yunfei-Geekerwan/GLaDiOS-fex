@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS changes with the Madeira Converter Exception. See legal/LICENSE-EXCEPTION.md.
+# Preserve upstream FEX and Madeira notices.
+
+--- a/FEX/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/Core.cpp
+@@ -947,6 +947,8 @@
+     return {};
+   }
+
++  // Never inherit the previous unit's eligibility, even for a custom IR handler.
++  Thread->OpDispatcher->VectorFolds = {};
+   if (!Thread->OpDispatcher->ResetWorkingList()) {   // pool-alloc-null-v1 madeira-bcd
+     // The IR buffer could not be allocated (the FEX address band is full and nothing idle was left to take back): no block is compiled;
+     // CompileBlock returns 0 and the guest gets its fault at its own RIP, instead of the emitter writing through NULL.
+@@ -999,6 +1001,22 @@
+           break;
+         }
+       }
++    }
++
++    // The module enables these only on the in-memory path. Recheck actual
++    // translation state, including any block that needs per-instruction SMC.
++    if ((HostFeatures.FoldMovmskps || HostFeatures.FoldBlendMask) && !HostFeatures.SupportsSVE() &&
++        BlockInfo->Is64BitMode &&
++        !ExtendedDebugInfo && !Config.GdbServer() && !Config.GDBSymbols() && !Config.SingleStepConfig() &&
++        MaxInst != 1 && Config.MaxInstPerBlock() != 1 && !FEX_MadeiraIRCapTarget &&
++        !Thread->CurrentFrame->State.Dr7 && !Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] &&
++        !CodeMapWriter && !WantsDiskCachePatching && !FEXCore::Config::Get_DISKCACHE() &&
++        !FEXCore::Config::Get_ENABLECODECACHINGWIP() && !RequiresRelocatableConstants() &&
++        !FEXCore::Utils::WritePriorityMutex::IosUnpublishedCompileActive() &&
++        !HotSMCBlock && Config.SMCChecks != FEXCore::Config::CONFIG_SMC_FULL &&
++        std::none_of(CodeBlocks.begin(), CodeBlocks.end(), [](const auto& Block) { return Block.ForceFullSMCDetection; })) {
++      Thread->OpDispatcher->VectorFolds.Movmskps = HostFeatures.FoldMovmskps;
++      Thread->OpDispatcher->VectorFolds.BlendMask = HostFeatures.FoldBlendMask;
+     }
+
+ #ifdef ZYDIS_DISASSEMBLER
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -125,6 +125,12 @@
+
+ class OpDispatchBuilder final : public IREmitter {
+ public:
++  // Set once per ordinary translation unit, before dispatching its first instruction.
++  struct {
++    bool Movmskps {};
++    bool BlendMask {};
++  } VectorFolds {};
++
+   Ref GetNewJumpBlock(uint64_t RIP) {
+     auto it = JumpTargets.find(RIP);
+     LOGMAN_THROW_A_FMT(it != JumpTargets.end(), "Couldn't find block generated for 0x{:x}", RIP);
+@@ -915,6 +921,8 @@
+   ///< Helper for PSHUD and VPERMILPS(imm) since they are the same instruction
+   Ref Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle);
+   bool HasPackedCompareMask(const X86Tables::DecodedOperand& Operand);
++  bool HasFullCompareMask(unsigned Reg, OpSize Width);
++  Ref SignMask4(Ref Input, bool Uniform);
+   // AVX 128-bit operations
+   Ref AVX128_LoadXMMRegister(uint32_t XMM, bool High);
+   void AVX128_StoreXMMRegister(uint32_t XMM, const Ref Src, bool High);
+@@ -2548,6 +2556,7 @@
+   void ClearCachedNamedConstants() {
+     memset(CachedNamedVectorConstants, 0, sizeof(CachedNamedVectorConstants));
+     CachedIndexedNamedVectorConstants.clear();
++    MaskWeights.SetInvalid();
+   }
+
+   std::optional<CondClass> DecodeNZCVCondition(uint8_t OP);
+@@ -3042,6 +3051,8 @@
+
+   ///< Segment telemetry tracking
+   uint32_t SegmentsNeedReadCheck {~0U};
++  // A list offset, not an extra register. Reset at each block entry.
++  IR::OrderedNodeWrapper MaskWeights {};
+   void CheckLegacySegmentWrite(Ref NewNode, uint32_t SegmentReg);
+   void CheckLegacySegmentRead(Ref NewNode, uint32_t SegmentReg);
+ };
+--- a/FEX/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEX/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -574,7 +574,19 @@
+   uintptr_t BcdSharedPage {};
+ #endif
+   // madeira-bcd x87-exact: added }
++
++  // GLaDiOS: four immutable weights fit inside the original frame padding.
++  alignas(16) uint32_t GladiosWordMask[4];
+ };
++
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++static constexpr size_t GladiosOldFrameEnd = offsetof(CpuStateFrame, BcdSharedPage) + sizeof(CpuStateFrame::BcdSharedPage);
++#else
++static constexpr size_t GladiosOldFrameEnd = offsetof(CpuStateFrame, x87_exact_valid) + sizeof(CpuStateFrame::x87_exact_valid);
++#endif
++static_assert(sizeof(CpuStateFrame) == ((GladiosOldFrameEnd + alignof(CpuStateFrame) - 1) / alignof(CpuStateFrame)) * alignof(CpuStateFrame));
++static_assert(offsetof(CpuStateFrame, GladiosWordMask) >= GladiosOldFrameEnd);
++static_assert(offsetof(CpuStateFrame, GladiosWordMask) % 16 == 0 && offsetof(CpuStateFrame, GladiosWordMask) <= 4095 * 16);
+ // madeira-bcd x87-exact: added {
+ // The JIT addresses both from STATE (LoadContext / StoreContext immediates; a release build does not check the range): a
+ // 32-bit access reaches 16380, a 64-bit one 32760.
+--- a/FEX/FEXCore/include/FEXCore/Core/HostFeatures.h
++++ b/FEX/FEXCore/include/FEXCore/Core/HostFeatures.h
+@@ -129,7 +129,10 @@
+   uint32_t FoldLEA           : 1 {}; // [42]
+   uint32_t FoldBranchMoves   : 1 {}; // [43]
+   uint32_t FoldSetCC         : 1 {}; // [44]
+-  uint32_t pad               : 19 {}; // [63:45]
++  uint32_t reservedBeforeMask : 5 {}; // [49:45]
++  uint32_t FoldMovmskps       : 1 {}; // [50]
++  uint32_t FoldBlendMask      : 1 {}; // [51]
++  uint32_t pad                : 12 {}; // [63:52]
+
+   // This affects codegen, but it isn't machine state
+   ProcessFeaturesHash ProcessFeatures {};

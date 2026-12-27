@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS changes with the Madeira Converter Exception. See legal/LICENSE-EXCEPTION.md.
+# Preserve upstream FEX and Madeira notices.
+
+--- a/FEX/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -281,6 +281,12 @@
+     // Copy named vector constants.
+     memcpy(Ptrs.NamedVectorConstants, NamedVectorConstants, sizeof(NamedVectorConstants));
+
++    const auto& Host = static_cast<Context::ContextImpl*>(ThreadState->CTX)->HostFeatures;
++    if (Host.FoldMovmskps && !Host.SupportsSVE()) {
++      constexpr uint32_t Bits[] {1, 2, 4, 8};
++      memcpy(ThreadState->CurrentFrame->GladiosWordMask, Bits, sizeof(Bits));
++    }
++
+     // Initialize Indexed named vector constants.
+     Ptrs.IndexedNamedVectorConstantPointers[FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFLW] =
+       reinterpret_cast<uint64_t>(PSHUFLW_LUT.data());
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp
+@@ -844,7 +844,12 @@
+     return _Lshr(OpSize::i64Bit, GPR, Constant(62));
+   };
+
+-  auto Mask4Byte = [this](Ref Src) {
++  auto Mask4Byte = [this, Op, Is128Bit, ElementSize](Ref Src) -> Ref {
++    if (VectorFolds.Movmskps && Is128Bit && ElementSize == OpSize::i32Bit) {
++      const bool Full = Op->Src[0].IsGPR() &&
++                        HasFullCompareMask(Op->Src[0].Data.GPR.GPR - X86State::REG_XMM_0, OpSize::i32Bit);
++      return SignMask4(Src, Full);
++    }
+     // Shift all the sign bits to the bottom of their respective elements.
+     Src = _VUShrI(OpSize::i128Bit, OpSize::i32Bit, Src, 31);
+     // Load the specific 128-bit movmskps shift elements operator.
+@@ -1688,7 +1693,8 @@
+
+   auto Convert = [&](Ref Src1, Ref Src2, Ref Mask) {
+     const auto ElementSizeBits = IR::OpSizeAsBits(ElementSize);
+-    Ref Shifted = _VSShrI(OpSize::i128Bit, ElementSize, Mask, ElementSizeBits - 1);
++    const bool Uniform = Is128Bit && VectorFolds.BlendMask && HasFullCompareMask(MaskRegister, ElementSize);
++    Ref Shifted = Uniform ? Mask : _VSShrI(OpSize::i128Bit, ElementSize, Mask, ElementSizeBits - 1);
+     return _VBSL(OpSize::i128Bit, Shifted, Src2, Src1);
+   };
+
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+@@ -741,7 +741,12 @@
+   const auto Size = OpSizeFromSrc(Op);
+   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+
+-  const auto F32Handler = [this](Ref Input, OpSize VecSize) {
++  const auto F32Handler = [this, Op, Size](Ref Input, OpSize VecSize) -> Ref {
++    if (VectorFolds.Movmskps && Size == OpSize::i128Bit) {
++      const bool Full = Op->Src[0].IsGPR() &&
++                        HasFullCompareMask(Op->Src[0].Data.GPR.GPR - X86State::REG_XMM_0, OpSize::i32Bit);
++      return SignMask4(Input, Full);
++    }
+     // Shift all the sign bits to the bottom of their respective elements.
+     Input = _VUShrI(VecSize, OpSize::i32Bit, Input, 31);
+     // Load the specific 128-bit movmskps shift elements operator.
+@@ -785,6 +790,49 @@
+     }
+     StoreResultGPR_WithOpSize(Op, Op->Dest, Result, GetGPROpSize());
+   }
++}
++
++// A comparison of wider elements also gives all-zero/all-one
++// fields at narrower granularity. The reverse is not true.
++bool OpDispatchBuilder::HasFullCompareMask(unsigned Reg, OpSize Width) {
++  Ref Def = Reg < 16 ? RegCache.LastDef[FPR0Index + Reg] : nullptr;
++  if (!Def) {
++    return false;
++  }
++  const auto* Op = GetOpHeader(WrapNode(Def));
++  if (Op->Size != OpSize::i128Bit || Op->ElementSize < Width || Op->ElementSize > OpSize::i64Bit) {
++    return false;
++  }
++  switch (Op->Op) {
++  case OP_VCMPEQ:
++  case OP_VCMPGT:
++  case OP_VCMPLTZ:
++  case OP_VCMPEQZ:
++  case OP_VCMPGTZ:
++  case OP_VFCMPEQ:
++  case OP_VFCMPGT:
++  case OP_VFCMPLT:
++  case OP_VFCMPLE:
++  case OP_VFCMPNEQ:
++  case OP_VFCMPORD:
++  case OP_VFCMPUNO:
++    return true;
++  default:
++    return false;
++  }
++}
++
++// Use a dedicated frame constant. The named MOVMSKPS shift vector,
++// code-cache layout and all existing offsets remain unchanged.
++Ref OpDispatchBuilder::SignMask4(Ref Input, bool Uniform) {
++  constexpr auto Size = OpSize::i128Bit;
++  const auto Signs = Uniform ? Input : _VCMPLTZ(Size, OpSize::i32Bit, Input);
++  if (MaskWeights.IsInvalid()) {
++    MaskWeights = WrapNode(_LoadContextFPR(Size, offsetof(Core::CpuStateFrame, GladiosWordMask)));
++  }
++  const auto Bits = UnwrapNode(MaskWeights);
++  auto Sum = _VAddV(Size, OpSize::i32Bit, _VAnd(Size, Signs, Bits));
++  return _VExtractToGPR(Size, OpSize::i32Bit, Sum, 0);
+ }
+
+ // GLaDiOS: packed integer comparisons already produce 00/ff bytes.
+@@ -4719,7 +4767,9 @@
+   //
+   // To emulate this on AArch64
+   // Arithmetic shift right by the element size, then use BSL to select the registers
+-  Mask = _VSShrI(Size, ElementSize, Mask, IR::OpSizeAsBits(ElementSize) - 1);
++  if (!VectorFolds.BlendMask || Size != OpSize::i128Bit || !HasFullCompareMask(0, ElementSize)) {
++    Mask = _VSShrI(Size, ElementSize, Mask, IR::OpSizeAsBits(ElementSize) - 1);
++  }
+
+   auto Result = _VBSL(Size, Mask, Src, Dest);
+
+@@ -4737,7 +4787,8 @@
+   const auto Src3Selector = Op->Src[2].Literal();
+   Ref Mask = LoadXMMRegister((Src3Selector >> 4) & 0b1111);
+
+-  Ref Shifted = _VSShrI(SrcSize, ElementSize, Mask, ElementSizeBits - 1);
++  const auto Uniform = VectorFolds.BlendMask && SrcSize == OpSize::i128Bit && HasFullCompareMask((Src3Selector >> 4) & 15, ElementSize);
++  Ref Shifted = Uniform ? Mask : _VSShrI(SrcSize, ElementSize, Mask, ElementSizeBits - 1);
+   Ref Result = _VBSL(SrcSize, Shifted, Src2, Src1);
+   StoreResultFPR(Op, Result);
+ }

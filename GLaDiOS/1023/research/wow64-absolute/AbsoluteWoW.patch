@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS changes with the Madeira Converter Exception. See legal/LICENSE-EXCEPTION.md.
+# Preserve upstream FEX and Madeira notices.
+
+--- a/FEX/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/Core.cpp
+@@ -946,6 +946,8 @@
+     return {};
+   }
+
++  // Never inherit the previous unit's eligibility, even for a custom IR handler.
++  Thread->OpDispatcher->FoldAbsoluteLoads = false;
+   if (!Thread->OpDispatcher->ResetWorkingList()) {   // pool-alloc-null-v1 madeira-bcd
+     // The IR buffer could not be allocated (the FEX address band is full and nothing idle was left to take back): no block is compiled;
+     // CompileBlock returns 0 and the guest gets its fault at its own RIP, instead of the emitter writing through NULL.
+@@ -998,6 +1000,21 @@
+           break;
+         }
+       }
++    }
++
++    // The module enables these only on the in-memory path. Recheck actual
++    // translation state, including any block that needs per-instruction SMC.
++    if (HostFeatures.FoldWow64Absolute && !HostFeatures.SupportsSVE() &&
++        !BlockInfo->Is64BitMode && GetGuestBase() && !HostFeatures.SupportsAVX() &&
++        !ExtendedDebugInfo && !Config.GdbServer() && !Config.GDBSymbols() && !Config.SingleStepConfig() &&
++        MaxInst != 1 && Config.MaxInstPerBlock() != 1 && !FEX_MadeiraIRCapTarget &&
++        !Thread->CurrentFrame->State.Dr7 && !Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] &&
++        !CodeMapWriter && !WantsDiskCachePatching && !FEXCore::Config::Get_DISKCACHE() &&
++        !FEXCore::Config::Get_ENABLECODECACHINGWIP() && !RequiresRelocatableConstants() &&
++        !FEXCore::Utils::WritePriorityMutex::IosUnpublishedCompileActive() &&
++        !HotSMCBlock && Config.SMCChecks != FEXCore::Config::CONFIG_SMC_FULL &&
++        std::none_of(CodeBlocks.begin(), CodeBlocks.end(), [](const auto& Block) { return Block.ForceFullSMCDetection; })) {
++      Thread->OpDispatcher->FoldAbsoluteLoads = true;
+     }
+
+ #ifdef ZYDIS_DISASSEMBLER
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -4112,6 +4112,7 @@
+ void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks,
+                                       uint32_t NumInstructions, bool _Is64BitMode, bool MonoBackpatcherBlock) {
+   Entry = RIP;
++  Absolute.Base = nullptr;
+   AnalyzeScalarMerges = false;
+ #if defined(FEX_IOS_HOST) && defined(_WIN32)
+   {
+@@ -4605,6 +4606,24 @@
+         Result = _VLoadVectorElement(OpSize::i128Bit, OpSize::i16Bit, Res, 4, Add(OpSize::i64Bit, MemSrc, 8));
+       }
+     } else {
++      // The i686 decoder uses RIPLiteral for an absolute disp32. Never fold
++      // segment, indexed, forced, patchable or relocated addresses. Keep the
++      // original guest-window conversion, TSO path and access for each read.
++      if (FoldAbsoluteLoads && Operand.IsRIPRelative() && !Operand.Data.RIPLiteral.PatchableDisp && !ForceLoad &&
++          !A.Base && !A.Index && !A.Segment && !A.NonTSO && A.AddrSize == OpSize::i32Bit && !IosXl.On &&
++          !(Op->Flags & X86Tables::DecodeFlags::FLAG_SEGMENTS) && AccessType == MemoryAccessType::DEFAULT &&
++          A.Offset >= 65536 && A.Offset <= UINT32_MAX && (A.Offset & 0xffff)) {
++        const uint32_t Address = A.Offset;
++        const auto Delta = static_cast<int64_t>(Address) - Absolute.Address;
++        if (Absolute.Base && Absolute.Block == GetCurrentBlock() && RegCache.Index - Absolute.Instruction <= 16 &&
++            Delta >= -4095 && Delta <= 4095) {
++          A.Base = Delta ? Add(OpSize::i32Bit, Absolute.Base, static_cast<uint64_t>(Delta)) : Absolute.Base;
++        } else {
++          A.Base = Constant(Address);
++          Absolute = {A.Base, GetCurrentBlock(), Address, RegCache.Index};
++        }
++        A.Offset = 0;
++      }
+       Result = _LoadMemAutoTSO(Class, OpSize, A, Align == OpSize::iInvalid ? OpSize : Align);
+     }
+   } else {
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -125,6 +125,9 @@
+
+ class OpDispatchBuilder final : public IREmitter {
+ public:
++  // Set once per ordinary translation unit, before dispatching its first instruction.
++  bool FoldAbsoluteLoads {};
++
+   Ref GetNewJumpBlock(uint64_t RIP) {
+     auto it = JumpTargets.find(RIP);
+     LOGMAN_THROW_A_FMT(it != JumpTargets.end(), "Couldn't find block generated for 0x{:x}", RIP);
+@@ -1282,6 +1285,7 @@
+         DefIndex = 0;
+       }
+       RegCache.Index = 0;
++      Absolute.Base = nullptr;
+     }
+
+     if (!MMXOnly) {
+@@ -2168,6 +2172,14 @@
+     // The index of the current instruction in the current block.
+     uint32_t Index;
+   } RegCache {};
++
++  // Only a guest address is shared. Each read still uses its own memory op.
++  struct {
++    Ref Base {};
++    Ref Block {};
++    uint32_t Address {};
++    uint32_t Instruction {};
++  } Absolute;
+
+   void InvalidateReg(uint8_t Index) {
+     uint64_t Bit = (1ull << (uint64_t)Index);
+--- a/FEX/FEXCore/include/FEXCore/Core/HostFeatures.h
++++ b/FEX/FEXCore/include/FEXCore/Core/HostFeatures.h
+@@ -127,7 +127,9 @@
+   uint32_t FoldBitfields     : 1 {}; // [40]
+   uint32_t FoldSIMD          : 1 {}; // [41]
+   uint32_t FoldLEA           : 1 {}; // [42]
+-  uint32_t pad               : 21 {}; // [63:43]
++  uint32_t reservedBeforeLoads : 10 {}; // [52:43]
++  uint32_t FoldWow64Absolute   : 1 {}; // [53]
++  uint32_t pad                 : 10 {}; // [63:54]
+
+   // This affects codegen, but it isn't machine state
+   ProcessFeaturesHash ProcessFeatures {};

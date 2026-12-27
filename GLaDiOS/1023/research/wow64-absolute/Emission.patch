@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS changes with the Madeira Converter Exception. See legal/LICENSE-EXCEPTION.md.
+# Preserve upstream FEX and Madeira notices.
+
+--- a/FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1063,6 +1063,12 @@
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+
+   CodeData.EntryPoints.clear();
++  // A long branch or buffer growth restarts emission at the first
++  // instruction. Discard abandoned offsets on fresh in-memory compiles.
++  if (!DebugData->GuestOpcodes.empty() && !CTX->DiskCache.IsReadingDiskCache() && !CTX->CodeCache.IsGeneratingCache) {
++    DebugData->GuestOpcodes.clear();
++    DebugData->Subblocks.clear();
++  }
+
+   // Fairly excessive buffer range to make sure we don't overflow
+   // One page baseline, plus SSANodeMultipler bytes, plus another page for guard page.
+@@ -1095,7 +1101,13 @@
+   CodeData.BlockBegin = GetCursorAddress<uint8_t*>();
+   LOGMAN_THROW_A_FMT(GetCursorOffset() == 0, "Needs to be zero");
+
+-  CodeData.EntryPoints.reserve(std::min<size_t>(IR->GetHeader()->BlockCount, 8));
++  const auto* Header = IR->GetHeader();
++  CodeData.EntryPoints.reserve(std::min<size_t>(Header->BlockCount, 8));
++  // Reserve only a bounded hint. The number of guest PC markers is not
++  // capped. Subblock offsets are consumed only by block symbol emission.
++  const auto Expected = static_cast<size_t>(Header->NumHostInstructions) + Header->BlockCount;
++  DebugData->GuestOpcodes.reserve(std::min<size_t>(Expected, 64));
++  const bool NameBlocks = CTX->Config.BlockJITNaming();
+
+   // Put the code header at the start of the data block.
+   ARMEmitter::BackwardLabel JITCodeHeaderLabel {};
+@@ -1262,8 +1274,10 @@
+       // [iOS-Madeira] verbose block-done log suppressed
+     }
+
+-    DebugData->Subblocks.push_back({static_cast<uint32_t>(BlockStartHostCode - CodeData.BlockBegin),
+-                                    static_cast<uint32_t>(GetCursorAddress<uint8_t*>() - BlockStartHostCode)});
++    if (NameBlocks) {
++      DebugData->Subblocks.push_back({static_cast<uint32_t>(BlockStartHostCode - CodeData.BlockBegin),
++                                      static_cast<uint32_t>(GetCursorAddress<uint8_t*>() - BlockStartHostCode)});
++    }
+   }
+
+   /* perf-silenced */ // LogMan::Msg::IFmt("[iOS] Arm64JIT: IR block loop done, emitting final branches...");
+--- a/FEX/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -89,7 +89,7 @@
+   }
+ }
+
+-int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
++[[clang::noinline]] int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
+   // Check for wraparound
+   if (Address + Size < Address) {
+     // Say that any bytes that wrapped around are unreadable
+@@ -147,7 +147,10 @@
+
+ std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
+   uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
+-  if (CheckRangeExecutable(ByteAddress, 1) == 1) {
++  // Test the exact byte against the current range. A debug register or
++  // a range miss still takes the complete breakpoint and mapping path.
++  const bool Covered = ByteAddress >= ExecutableRangeBase && ByteAddress < ExecutableRangeEnd && !Thread->CurrentFrame->State.Dr7;
++  if (Covered || CheckRangeExecutable(ByteAddress, 1) == 1) {
+     return InstStream.AdjustedInstStream[InstructionSize + Offset];
+   } else {
+     return std::nullopt;
+@@ -161,7 +164,11 @@
+   uint64_t Address = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize);
+   LastFieldReadOffset = (uint8_t)InstructionSize;
+   LastFieldReadSize = Size;
+-  auto ReadableSize = CheckRangeExecutable(Address, Size);
++  // Check the current field, without a speculative fetch or a cached
++  // permission bit. Subtraction after both bounds prevents wraparound.
++  const bool Covered = Address >= ExecutableRangeBase && Address < ExecutableRangeEnd &&
++                       Size <= ExecutableRangeEnd - Address && !Thread->CurrentFrame->State.Dr7;
++  auto ReadableSize = Covered ? Size : CheckRangeExecutable(Address, Size);
+   if (ReadableSize == Size) {
+     std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
+   } else {
