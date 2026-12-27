@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
++++ b/FEX/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+@@ -285,15 +285,23 @@
+   size_t Scrubbed = 0;
+   for (size_t Off = 0; Off < Size; Off += Page) {
+     const size_t Chunk = (Size - Off < Page) ? (Size - Off) : Page;
+-    const uint64_t* Q = reinterpret_cast<const uint64_t*>(P + Off);
+-    bool Zero = true;
+-    for (size_t i = 0; i < Chunk / 8; i++) {
+-      if (Q[i]) {
+-        Zero = false;
+-        break;
++    // Accumulate independent words so the compiler can vectorize the
++    // all-zero path. Stop after the first dirty group and never touch
++    // bytes beyond this page, including an unaligned or short tail.
++    constexpr size_t Batch = 128;
++    size_t At = 0;
++    uint64_t Bits = 0;
++    for (; At + Batch <= Chunk && !Bits; At += Batch) {
++      for (size_t i = 0; i < Batch; i += sizeof(uint64_t)) {
++        uint64_t Word;
++        memcpy(&Word, P + Off + At + i, sizeof(Word));
++        Bits |= Word;
+       }
+     }
+-    if (!Zero) {
++    for (; At < Chunk && !Bits; ++At) {
++      Bits |= static_cast<unsigned char>(P[Off + At]);
++    }
++    if (Bits) {
+       memset(P + Off, 0, Chunk);
+       Scrubbed += Chunk;
+     }

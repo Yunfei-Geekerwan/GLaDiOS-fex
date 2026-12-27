@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -146,7 +146,7 @@
+
+ std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
+   uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
+-  if (CheckRangeExecutable(ByteAddress, 1) == 1) {
++  if (InstructionSize + Offset < VerifiedLength || CheckRangeExecutable(ByteAddress, 1) == 1) {
+     return InstStream.AdjustedInstStream[InstructionSize + Offset];
+   } else {
+     return std::nullopt;
+@@ -160,7 +160,7 @@
+   uint64_t Address = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize);
+   LastFieldReadOffset = (uint8_t)InstructionSize;
+   LastFieldReadSize = Size;
+-  auto ReadableSize = CheckRangeExecutable(Address, Size);
++  auto ReadableSize = InstructionSize + Size <= VerifiedLength ? Size : CheckRangeExecutable(Address, Size);
+   if (ReadableSize == Size) {
+     std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
+   } else {
+@@ -1700,6 +1700,13 @@
+       auto OpAddress = BlockIt->Entry + PCOffset;
+       auto OpMaxAddress = OpAddress + MAX_INST_SIZE;
+
++      // Reuse a validated guest range for this instruction only. No extra
++      // bytes are fetched. Breakpoints and short tails use the ordinary checks.
++      const auto Fetch = reinterpret_cast<uint64_t>(InstStream.InstStream);
++      const bool Covered = Fetch >= ExecutableRangeBase && Fetch < ExecutableRangeEnd &&
++                           ExecutableRangeEnd - Fetch >= MAX_INST_SIZE && !Thread->CurrentFrame->State.Dr7;
++      VerifiedLength = Covered ? MAX_INST_SIZE : 0;
++
+       auto OpMinPage = OpAddress & FEXCore::Utils::FEX_PAGE_MASK;
+       auto OpMaxPage = OpMaxAddress & FEXCore::Utils::FEX_PAGE_MASK;
+
+--- a/FEX/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEX/FEXCore/Source/Interface/Core/Frontend.h
+@@ -96,6 +96,7 @@
+
+   void ResetExecutableRangeCache() {
+     ExecutableRangeBase = ExecutableRangeEnd = 0;
++    VerifiedLength = 0;
+   }
+
+ private:
+@@ -198,6 +199,7 @@
+   // Contains the full decoded instruction, unless it is a `Thunk` instruction.
+   std::array<uint8_t, MAX_INST_SIZE> Instruction;
+   uint8_t LastEscapePrefix {};
++  uint8_t VerifiedLength {};
+   FEXCore::X86Tables::DecodedInst* DecodeInst;
+
+   // This is for multiblock data tracking

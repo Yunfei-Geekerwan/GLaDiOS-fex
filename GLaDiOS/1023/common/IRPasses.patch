@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/CMakeLists.txt
++++ b/FEX/FEXCore/Source/CMakeLists.txt
+@@ -301,5 +301,14 @@
+ endfunction()
+
+ AddObject(${PROJECT_NAME}_object)
++# GLaDiOS builds without LTO. Keep the generated opcode properties in
++# reach of the two passes that query them for each SSA instruction.
++set_target_properties(${PROJECT_NAME}_object PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP)
++set_source_files_properties(
++  Interface/IR/IRDumper.cpp
++  Interface/IR/IREmitter.cpp
++  Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++  Interface/IR/Passes/RegisterAllocationPass.cpp
++  PROPERTIES UNITY_GROUP ir_passes)
+ AddLibrary(${PROJECT_NAME} STATIC)
+ AddLibrary(${PROJECT_NAME}_shared SHARED)

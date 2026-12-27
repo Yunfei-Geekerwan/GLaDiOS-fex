@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+@@ -832,6 +832,22 @@
+   }
+ }
+
++// GLaDiOS: packed integer comparisons already produce 00/ff bytes.
++// CMLT would reproduce them unchanged. Require a full 128-bit definition.
++bool OpDispatchBuilder::HasPackedCompareMask(const X86Tables::DecodedOperand& Operand) {
++  if (!CTX->HostFeatures.FoldSIMD || !Operand.IsGPR()) {
++    return false;
++  }
++  const unsigned Reg = Operand.Data.GPR.GPR - X86State::REG_XMM_0;
++  const Ref Def = Reg < 16 ? RegCache.LastDef[FPR0Index + Reg] : nullptr;
++  if (!Def) {
++    return false;
++  }
++  const auto* H = GetOpHeader(WrapNode(Def));
++  return H->Size == OpSize::i128Bit && (H->Op == OP_VCMPEQ || H->Op == OP_VCMPGT || H->Op == OP_VCMPEQZ ||
++                                       H->Op == OP_VCMPGTZ || H->Op == OP_VCMPLTZ);
++}
++
+ void OpDispatchBuilder::MOVMSKOpOne(OpcodeArgs) {
+   const auto SrcSize = OpSizeFromSrc(Op);
+   const auto Is256Bit = SrcSize == OpSize::i256Bit;
+@@ -840,7 +856,8 @@
+   Ref Src = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+   Ref VMask = LoadAndCacheNamedVectorConstant(SrcSize, NAMED_VECTOR_MOVMASKB);
+
+-  auto VCMP = _VCMPLTZ(SrcSize, OpSize::i8Bit, Src);
++  const bool Masked = SrcSize == OpSize::i128Bit && HasPackedCompareMask(Op->Src[0]);
++  auto VCMP = Masked ? Src : _VCMPLTZ(SrcSize, OpSize::i8Bit, Src);
+   auto VAnd = _VAnd(SrcSize, VCMP, VMask);
+
+   // Since we also handle the MM MOVMSKB here too,
+@@ -1763,6 +1780,15 @@
+     ///< Broadcast top two elements to each half of the register
+     return _VZip2(OpSize::i128Bit, OpSize::i32Bit, Src, Src);
+   default: {
++    // GLaDiOS: each output lane owns two selector bits. When only
++    // one selector changed, insert its source directly into that lane.
++    if (CTX->HostFeatures.FoldSIMD) {
++      const unsigned Changed = Shuffle ^ IdentityCopy;
++      const unsigned Lane = std::countr_zero(Changed) / 2;
++      if (Lane < 4 && (Changed >> (2 * Lane)) <= 3) {
++        return _VInsElement(OpSize::i128Bit, OpSize::i32Bit, Lane, (Shuffle >> (2 * Lane)) & 3, Src, Src);
++      }
++    }
+     // PSHUFD needs to scale index by 16.
+     auto LookupIndexes =
+       LoadAndCacheIndexedNamedVectorConstant(OpSize::i128Bit, FEXCore::IR::IndexNamedVectorConstant::INDEXED_NAMED_VECTOR_PSHUFD, Shuffle * 16);
+@@ -2041,6 +2067,20 @@
+   Ref Src2Node = LoadSourceFPR(Op, Op->Src[0], Op->Flags);
+   uint8_t Shuffle = Op->Src[1].Literal();
+
++  // GLaDiOS: MOVAPS dst,src followed by SHUFPS dst,src can use the
++  // single-source shuffle when src has not been redefined in this block.
++  if (CTX->HostFeatures.FoldSIMD && ElementSize == OpSize::i32Bit && Op->Src[0].IsGPR() && Src1Node != Src2Node) {
++    const unsigned Dst = Op->Dest.Data.GPR.GPR - X86State::REG_XMM_0;
++    const unsigned Src = Op->Src[0].Data.GPR.GPR - X86State::REG_XMM_0;
++    if (Dst < 16 && Src < 16) {
++      const Ref Copy = RegCache.LastDef[FPR0Index + Dst];
++      if (Copy && IsValueLoadRegister(WrapNode(Copy), RegClass::FPR, Src) &&
++          RegCache.LastDefIndex[FPR0Index + Dst] > RegCache.LastDefIndex[FPR0Index + Src]) {
++        Src1Node = Src2Node;
++      }
++    }
++  }
++
+   Ref Result = SHUFOpImpl(OpSizeFromDst(Op), ElementSize, Src1Node, Src2Node, Shuffle);
+   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, Result);
+ }
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp
+@@ -883,8 +883,9 @@
+   auto Src = AVX128_LoadSource_WithOpSize(Op, Op->Src[0], Op->Flags, !Is128Bit);
+   Ref VMask = LoadAndCacheNamedVectorConstant(OpSize::i128Bit, NAMED_VECTOR_MOVMASKB);
+
+-  auto Mask1Byte = [this](Ref Src, Ref VMask) {
+-    auto VCMP = _VCMPLTZ(OpSize::i128Bit, OpSize::i8Bit, Src);
++  const bool Masked = Is128Bit && HasPackedCompareMask(Op->Src[0]);
++  auto Mask1Byte = [this, Masked](Ref Src, Ref VMask) {
++    auto VCMP = Masked ? Src : _VCMPLTZ(OpSize::i128Bit, OpSize::i8Bit, Src);
+     auto VAnd = _VAnd(OpSize::i128Bit, VCMP, VMask);
+
+     auto VAdd1 = _VAddP(OpSize::i128Bit, OpSize::i8Bit, VAnd, VAnd);
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -914,6 +914,7 @@
+
+   ///< Helper for PSHUD and VPERMILPS(imm) since they are the same instruction
+   Ref Single128Bit4ByteVectorShuffle(Ref Src, uint8_t Shuffle);
++  bool HasPackedCompareMask(const X86Tables::DecodedOperand& Operand);
+   // AVX 128-bit operations
+   Ref AVX128_LoadXMMRegister(uint32_t XMM, bool High);
+   void AVX128_StoreXMMRegister(uint32_t XMM, const Ref Src, bool High);

@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEX/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -96,14 +96,20 @@
+   uint64_t Entry {};
+   CPUBackend::CompiledCode CodeData {};
+
+-  fextl::vector<ARMEmitter::BiDirectionalLabel> JumpTargets;
++  // Use the block ID for both labels. The first is the body, the second
++  // the return entry. Neither can move while references are live.
++  using BlockLabels = std::pair<ARMEmitter::BiDirectionalLabel, ARMEmitter::BiDirectionalLabel>;
++  fextl::vector<BlockLabels> JumpTargets;
+
+   ARMEmitter::BiDirectionalLabel* JumpTarget(IR::OrderedNodeWrapper Node) {
+     auto Block = IR->GetOp<IR::IROp_CodeBlock>(Node);
+-    return &JumpTargets[Block->ID];
+-  }
+-
+-  fextl::map<IR::NodeID, ARMEmitter::BiDirectionalLabel> CallReturnTargets;
++    return &JumpTargets[Block->ID].first;
++  }
++
++  ARMEmitter::BiDirectionalLabel* ReturnTarget(IR::OrderedNodeWrapper Node) {
++    auto Block = IR->GetOp<IR::IROp_CodeBlock>(Node);
++    return &JumpTargets[Block->ID].second;
++  }
+
+   struct PendingJumpThunk {
+     uint64_t CallerAddress;
+--- a/FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1053,3 +1053,6 @@
+   JumpTargets.clear();
+-  CallReturnTargets.clear();
++  // Avoid retaining unusually large tables on every guest thread.
++  if (JumpTargets.capacity() > 512 && IR->GetHeader()->BlockCount <= 512) [[unlikely]] {
++    fextl::vector<BlockLabels> {}.swap(JumpTargets);
++  }
+   PendingJumpThunks.clear();
+@@ -1198,4 +1201,4 @@
+     {
+-      const auto Node = IR->GetID(BlockNode);
+-      const auto Target = &JumpTargets[BlockIROp->ID];
++      auto* Labels = &JumpTargets[BlockIROp->ID];
++      const auto Target = &Labels->first;
+
+@@ -1214,3 +1217,3 @@
+
+-        const auto IsReturnTarget = CallReturnTargets.try_emplace(Node).first;
++        const auto IsReturnTarget = Labels;
+         if (PendingTargetLabel) {
+--- a/FEX/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -255,12 +255,12 @@
+           // Arm64Emitter.h), so there is no push. The adr stays: it is the known-call marker that
+           // ExitFunctionLink looks for to relink this callsite as a `bl`.
+           if (!Op->CallReturnBlock.IsInvalid()) {
+-            PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
++            PendingCallReturnTargetLabel = ReturnTarget(Op->CallReturnBlock);
+             (void)adr(TMP1, &l_CallReturn);
+           }
+         } else if (!Op->CallReturnBlock.IsInvalid()) {
+           auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+-          PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
++          PendingCallReturnTargetLabel = ReturnTarget(Op->CallReturnBlock);
+           (void)adr(TMP1, &l_CallReturn);
+           stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+         } else {
+@@ -425,11 +425,11 @@
+         // No shadow-stack push in this module; this callsite is a register blr that is never
+         // backpatched, so no marker is needed either.
+         if (!Op->CallReturnBlock.IsInvalid()) {
+-          PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
++          PendingCallReturnTargetLabel = ReturnTarget(Op->CallReturnBlock);
+         }
+       } else if (!Op->CallReturnBlock.IsInvalid()) {
+         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+-        PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
++        PendingCallReturnTargetLabel = ReturnTarget(Op->CallReturnBlock);
+         (void)adr(TMP1, &l_CallReturn);
+         stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+       } else {

@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEX/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -256,6 +256,10 @@
+   // Be aware of the impact of changing this frequently!
+   static constexpr uint16_t FormatVersion = 52;
+
++  // 'GL', FXCC layout 2, GLaDiOS RIP metadata revision 1. Older code can
++  // carry stale host offsets when the emitter restarts a block.
++  static constexpr uint32_t RIPMapRevision = 0x474c0201;
++
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+
+ } // namespace DiskCache
+--- a/FEX/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -401,6 +401,9 @@
+     }
+
+     fextl::string SerializedConfig = FEXCore::Config::SerializeForCache();
++    // Separate both file names and lookup keys at the process level. Changing
++    // the machine bucket would let normal pruning remove the previous cache.
++    SerializedConfig.append(reinterpret_cast<const char*>(&RIPMapRevision), sizeof(RIPMapRevision));
+
+     const auto HostFeatureHash = CTX->HostFeatures.HashForCaching();
+
+--- a/FEX/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -278,7 +278,7 @@
+   // Version history:
+   // 1: Initial version
+   // 2: Padding code buffer data to enable direct mapping
+-  uint32_t FormatVersion = 2;
++  uint32_t FormatVersion = DiskCache::RIPMapRevision;
+   uint8_t FEXVersion[20] = {};
+   uint32_t NumBlocks;
+   uint32_t NumCodePages;
+@@ -673,9 +673,17 @@
+
+   // Read file header
+   CodeCacheHeader header {};
++  if (CacheFile.size_bytes() < sizeof(header)) {
++    return nullptr;
++  }
+   ::memcpy(&header, CacheFile.data(), sizeof(header));
+
+   if (!std::ranges::equal(header.Magic, header.ExpectedMagic)) {
+     LogMan::Msg::EFmt("Invalid cache file header");
++    return nullptr;
++  }
++
++  if (header.FormatVersion != DiskCache::RIPMapRevision) {
++    LogMan::Msg::IFmt("Skipping code cache with incompatible RIP metadata");
+     return nullptr;
+   }

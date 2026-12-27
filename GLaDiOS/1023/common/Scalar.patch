@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1585,6 +1585,9 @@
+   //   - Example 32bit ADDSS Dest, Src
+   //   - Dest[31:0] = Dest[31:0] + Src[31:0]
+   //   - Dest[{256,128}:32] = (Unmodified)
++  bool HasZeroUpperLanes(const X86Tables::DecodedOperand& Upper, OpSize ElementSize);
++  Ref ScalarBinary(IROps IROp, OpSize Size, OpSize ElementSize, const X86Tables::DecodedOperand& Upper,
++                   Ref Src1, Ref Src2, bool ZeroUpperBits);
+   Ref VectorScalarInsertALUOpImpl(OpcodeArgs, IROps IROp, IR::OpSize DstSize, IR::OpSize ElementSize,
+                                   const X86Tables::DecodedOperand& Src1Op, const X86Tables::DecodedOperand& Src2Op, bool ZeroUpperBits);
+
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+@@ -327,6 +327,53 @@
+   StoreResult_WithAVXInsert(VectorOpType::SSE, RegClass::FPR, Op, ALUOp);
+ }
+
++// GLaDiOS: LastDef is cleared at block boundaries. Only accept definitions
++// that zero every bit above the selected lane. A register MOVSS/MOVSD is an
++// insert and must not qualify. Neither may a 64-bit load followed by ADDSS.
++bool OpDispatchBuilder::HasZeroUpperLanes(const X86Tables::DecodedOperand& Upper, OpSize ElementSize) {
++  if (!Upper.IsGPR() || Upper.Data.GPR.GPR < X86State::REG_XMM_0 || Upper.Data.GPR.GPR > X86State::REG_XMM_15) {
++    return false;
++  }
++  const Ref Def = LastDefFollowCopy(Upper);
++  if (!Def) {
++    return false;
++  }
++  const auto* Header = GetOpHeader(WrapNode(Def));
++  if (Header->Op == OP_LOADNAMEDVECTORCONSTANT) {
++    return Header->C<IROp_LoadNamedVectorConstant>()->Constant == NAMED_VECTOR_ZERO;
++  }
++  if (Header->Size != ElementSize || Header->ElementSize != ElementSize) {
++    return false;
++  }
++  switch (Header->Op) {
++  case OP_LOADMEM: return Header->C<IROp_LoadMem>()->Class == RegClass::FPR;
++  case OP_LOADMEMTSO: return Header->C<IROp_LoadMemTSO>()->Class == RegClass::FPR;
++  case OP_VFADD:
++  case OP_VFSUB:
++  case OP_VFMUL:
++  case OP_VFDIV: return true;
++  default: return false;
++  }
++}
++
++// Scalar NEON writes clear the other lanes with AFP disabled. Preserve the
++// first operand's upper bits (legacy destination or VEX source 1) otherwise.
++// Keep the arithmetic and its operand order identical, including for NaNs.
++Ref OpDispatchBuilder::ScalarBinary(IROps IROp, OpSize Size, OpSize ElementSize, const X86Tables::DecodedOperand& Upper,
++                                    Ref Src1, Ref Src2, bool ZeroUpperBits) {
++  if (CTX->HostFeatures.FoldScalarInserts && Size == OpSize::i128Bit && HasZeroUpperLanes(Upper, ElementSize)) {
++    switch (IROp) {
++    case OP_VFADDSCALARINSERT: return _VFAdd(ElementSize, ElementSize, Src1, Src2);
++    case OP_VFSUBSCALARINSERT: return _VFSub(ElementSize, ElementSize, Src1, Src2);
++    case OP_VFMULSCALARINSERT: return _VFMul(ElementSize, ElementSize, Src1, Src2);
++    case OP_VFDIVSCALARINSERT: return _VFDiv(ElementSize, ElementSize, Src1, Src2);
++    default: break;
++    }
++  }
++  DeriveOp(ALUOp, IROp, _VFAddScalarInsert(Size, ElementSize, Src1, Src2, ZeroUpperBits));
++  return ALUOp;
++}
++
+ Ref OpDispatchBuilder::VectorScalarInsertALUOpImpl(OpcodeArgs, IROps IROp, IR::OpSize DstSize, IR::OpSize ElementSize,
+                                                    const X86Tables::DecodedOperand& Src1Op, const X86Tables::DecodedOperand& Src2Op,
+                                                    bool ZeroUpperBits) {
+@@ -338,9 +385,7 @@
+   Ref Src1 = LoadSourceFPR_WithOpSize(Op, Src1Op, DstSize, Op->Flags);
+   Ref Src2 = LoadSourceFPR_WithOpSize(Op, Src2Op, SrcSize, Op->Flags, {.AllowUpperGarbage = true});
+
+-  // If OpSize == ElementSize then it only does the lower scalar op
+-  DeriveOp(ALUOp, IROp, _VFAddScalarInsert(DstSize, ElementSize, Src1, Src2, ZeroUpperBits));
+-  return ALUOp;
++  return ScalarBinary(IROp, DstSize, ElementSize, Src1Op, Src1, Src2, ZeroUpperBits);
+ }
+
+ void OpDispatchBuilder::VectorScalarInsertALUOp(OpcodeArgs, IROps IROp, IR::OpSize ElementSize) {
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp
+@@ -661,8 +661,7 @@
+     Src2.Low = LoadSourceFPR_WithOpSize(Op, Op->Src[1], SrcSize, Op->Flags);
+   }
+
+-  // If OpSize == ElementSize then it only does the lower scalar op
+-  DeriveOp(Result_Low, IROp, _VFAddScalarInsert(OpSize::i128Bit, ElementSize, Src1.Low, Src2.Low, false));
++  auto Result_Low = ScalarBinary(IROp, OpSize::i128Bit, ElementSize, Op->Src[0], Src1.Low, Src2.Low, false);
+   auto High = LoadZeroVector(OpSize::i128Bit);
+   AVX128_StoreResult_WithOpSize(Op, Op->Dest, RefPair {.Low = Result_Low, .High = High});
+ }

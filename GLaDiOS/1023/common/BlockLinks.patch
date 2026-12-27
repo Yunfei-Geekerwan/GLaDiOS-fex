@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEX/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -8,4 +8,5 @@
+ #include <FEXCore/Utils/WritePriorityMutex.h>
+
++#include <FEXCore/fextl/list.h>
+ #include <FEXCore/fextl/map.h>
+ #include <FEXCore/fextl/memory_resource.h>
+@@ -18,5 +19,8 @@
+ #include <memory>
+ #include <ranges>
++#include <cstddef>
+ #include <cstdint>
++#include <new>
++#include <type_traits>
+ #include <span>
+ #include <stddef.h>
+@@ -109,13 +113,76 @@
+   };
+
+-  // Use a monotonic buffer resource to allocate both the std::pmr::map and its members.
+-  // This allows us to quickly clear the block link map by clearing the monotonic allocator.
+-  // If we had allocated the block link map without the MBR, then clearing the map would require slowly
+-  // walking each block member and destructing objects.
+-  //
+-  // This makes `BlockLinks` look like a raw pointer that could memory leak, but since it is backed by the MBR, it won't.
+-  fextl::pmr::named_monotonic_page_buffer_resource BlockLinks_mbr;
++  // Use a monotonic page cursor for new links. Reuse erased nodes before
++  // growing the table. The existing map write lock covers both operations.
++  class BlockLinkResource final : public std::pmr::memory_resource {
++    // Leave room for the list links in one 4 KiB rpmalloc small block.
++    struct Page {
++      alignas(std::max_align_t) std::byte Data[FEXCore::Utils::FEX_PAGE_SIZE - 2 * sizeof(void*)];
++      Page() {} // No need to zero unconstructed nodes.
++    };
++    fextl::list<Page> Pages;
++    decltype(Pages)::iterator NextPage {Pages.end()};
++    void* Cursor {};
++    size_t Remaining {};
++
++    struct Node {
++      Node* Next;
++    };
++    Node* Free {};
++    size_t FreeSize {};
++    size_t FreeAlignment {};
++
++    void* do_allocate(size_t Bytes, size_t Alignment) override {
++      if (Free && Bytes == FreeSize && Alignment == FreeAlignment) {
++        return std::exchange(Free, Free->Next);
++      }
++      if (!Cursor || Remaining < Bytes || !std::align(Alignment, Bytes, Cursor, Remaining)) [[unlikely]] {
++        if (Bytes > sizeof(Page::Data) || Alignment > alignof(Page)) [[unlikely]] {
++          fextl::ReportAllocationFailure(Alignment, Bytes);
++        }
++        auto& P = NextPage == Pages.end() ? Pages.emplace_back() : *NextPage++;
++        Cursor = P.Data;
++        Remaining = sizeof(P.Data);
++      }
++      Remaining -= Bytes;
++      return std::exchange(Cursor, static_cast<std::byte*>(Cursor) + Bytes);
++    }
++
++    void do_deallocate(void* Ptr, size_t Bytes, size_t Alignment) override {
++      // The tree has one node type. Ignore any other allocation class.
++      if (Bytes < sizeof(Node) || Alignment < alignof(Node) ||
++          (Free && (Bytes != FreeSize || Alignment != FreeAlignment))) {
++        return;
++      }
++      FreeSize = Bytes;
++      FreeAlignment = Alignment;
++      Free = ::new (Ptr) Node {Free};
++    }
++
++    bool do_is_equal(const std::pmr::memory_resource& Other) const noexcept override {
++      return this == &Other;
++    }
++
++  public:
++    BlockLinkResource() = default;
++    BlockLinkResource(const BlockLinkResource&) = delete;
++    BlockLinkResource& operator=(const BlockLinkResource&) = delete;
++
++    // Whole-cache invalidation happens under the map lock. Rewind in place
++    // so it cannot enter the OS allocator to release or remap the pages.
++    void Reset() noexcept {
++      NextPage = Pages.begin();
++      Free = nullptr;
++      Cursor = nullptr;
++      Remaining = 0;
++    }
++  };
++
++  // The whole tree and its trivial payloads live in these pages. Reset
++  // reuses them in place. The last code-buffer owner releases the list.
++  BlockLinkResource BlockLinks_mbr;
+   using BlockLinksMapType = std::pmr::map<BlockLinkTag, FEXCore::Context::BlockDelinkerFunc>;
+-  fextl::unique_ptr<std::pmr::polymorphic_allocator<std::byte>> BlockLinks_pma;
++  static_assert(std::is_trivially_destructible_v<BlockLinksMapType::value_type>);
++  std::pmr::polymorphic_allocator<std::byte> BlockLinks_pma {&BlockLinks_mbr};
+   BlockLinksMapType* BlockLinks;
+
+--- a/FEX/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -29,9 +29,5 @@
+ #endif
+ GuestToHostMap::GuestToHostMap()
+-  : BlockLinks_mbr {"FEXMem_BlockLinks"} {
+-  BlockLinks_pma = fextl::make_unique<std::pmr::polymorphic_allocator<std::byte>>(&BlockLinks_mbr);
+-  // Setup our PMR map.
+-  BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
+-}
++  : BlockLinks {BlockLinks_pma.new_object<BlockLinksMapType>()} {}
+
+ // iOS-Madeira ml606: live/cumulative census for the L1-only A/B. `live` is what
+@@ -219,7 +215,4 @@
+   LookupCacheLive.fetch_sub(1, std::memory_order_relaxed);
+   LookupCacheBytesLive.fetch_sub(AllocationSize, std::memory_order_relaxed);
+-
+-  // No need to free BlockLinks map.
+-  // These will get freed when their memory allocators are deallocated.
+ }
+
+@@ -263,6 +256,6 @@
+
+ void GuestToHostMap::ClearCache(const LookupCacheWriteLockToken&) {
+-  // Allocate a new pointer from the BlockLinks pma again.
+-  BlockLinks = BlockLinks_pma->new_object<BlockLinksMapType>();
++  BlockLinks_mbr.Reset();
++  BlockLinks = BlockLinks_pma.new_object<BlockLinksMapType>();
+   // All code is gone, clear the block list
+   BlockList.clear();

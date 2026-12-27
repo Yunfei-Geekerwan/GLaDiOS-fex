@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1473,7 +1473,43 @@
+   // FEX convention for CF at the end of blocks: INVERTED.
+   const bool CFInvertedABI {true};
+
+-  fextl::map<uint64_t, JumpTargetInfo> JumpTargets;
++  // Targets are known before translation starts. Keep the decoder's
++  // address order and use a dense table through Finalize. Once building
++  // finishes, only HaveEmitted changes, so find() cannot invalidate a row.
++  struct TargetTable {
++    using Row = std::pair<uint64_t, JumpTargetInfo>;
++    using Iterator = fextl::vector<Row>::iterator;
++    fextl::vector<Row> Rows;
++
++    void clear() {
++      Rows.clear();
++      if (Rows.capacity() > 512) {
++        fextl::vector<Row> {}.swap(Rows);
++      }
++    }
++    void reserve(size_t Count) { Rows.reserve(Count); }
++    Iterator begin() { return Rows.begin(); }
++    Iterator end() { return Rows.end(); }
++
++    Iterator lower_bound(uint64_t Address) {
++      return std::lower_bound(Rows.begin(), Rows.end(), Address, [](const Row& R, uint64_t A) { return R.first < A; });
++    }
++    Iterator find(uint64_t Address) {
++      auto It = lower_bound(Address);
++      return It != end() && It->first == Address ? It : end();
++    }
++    void add(uint64_t Address, JumpTargetInfo Info) {
++      if (Rows.empty() || Rows.back().first < Address) {
++        Rows.emplace_back(Address, Info);
++      } else {
++        // Preserve map::try_emplace semantics for repeated or unordered input.
++        auto It = lower_bound(Address);
++        if (It == end() || It->first != Address) {
++          Rows.emplace(It, Address, Info);
++        }
++      }
++    }
++  } JumpTargets;
+   bool HandledLock {false};
+   bool DecodeFailure {false};
+   bool NeedsBlockEnd {false};
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -4120,10 +4120,11 @@
+
+ void OpDispatchBuilder::CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks) {
+   Ref PrevCodeBlock {};
++  JumpTargets.reserve(Blocks->size());
+   for (auto& Target : *Blocks) {
+     auto CodeNode = CreateCodeNode(Target.IsEntryPoint, Target.Entry - Entry);
+
+-    JumpTargets.try_emplace(Target.Entry, JumpTargetInfo {CodeNode, false, Target.IsEntryPoint});
++    JumpTargets.add(Target.Entry, JumpTargetInfo {CodeNode, false, Target.IsEntryPoint});
+
+     if (PrevCodeBlock) {
+       LinkCodeBlocks(PrevCodeBlock, CodeNode);

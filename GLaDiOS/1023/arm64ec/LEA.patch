@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -93,6 +93,36 @@
+                                                                           OpSize::i32Bit;
+   } else {
+     DstSize = OpAddr == X86Tables::DecodeFlags::FLAG_OPERAND_SIZE_LAST ? OpSize::i16Bit : OpSize::i32Bit;
++  }
++
++  // GLaDiOS: for LEA r32 in 64-bit address mode the result is modulo
++  // 2^32. Perform the shifts and additions at that width so AArch64
++  // zero-extends the result without an extra move through a temporary.
++  const auto& Addr = Op->Src[0];
++  const auto FoldSIB = [&]() {
++    const auto& SIB = Addr.Data.SIB;
++    const auto Dst = Op->Dest.Data.GPR.GPR;
++    // Keep a scaled register or an in-place base update compact. For
++    // three distinct registers, limit folding to a chain of scaled adds.
++    if (SIB.Base == SIB.Index || SIB.Base == Dst) {
++      return true;
++    }
++    if (SIB.Index == Dst) {
++      return false;
++    }
++    const auto Scaled = [&](unsigned Reg) {
++      const Ref Def = Reg < 16 ? RegCache.LastDef[GPR0Index + Reg] : nullptr;
++      return Def && GetOpHeader(WrapNode(Def))->Op == OP_ADDSHIFT;
++    };
++    return Scaled(SIB.Base) || Scaled(SIB.Index);
++  };
++  if (CTX->HostFeatures.FoldLEA && Is64BitMode && DstSize == OpSize::i32Bit &&
++      !(Op->Flags & (X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE | X86Tables::DecodeFlags::FLAG_SEGMENTS)) &&
++      ((Addr.IsSIB() && !Addr.Data.SIB.PatchableDisp && FoldSIB()) ||
++       (Addr.IsGPRIndirect() && !Addr.Data.GPRIndirect.PatchableDisp))) {
++    const auto A = DecodeAddress(Op, Addr, MemoryAccessType::DEFAULT, true);
++    StoreResultGPR_WithOpSize(Op, Op->Dest, LoadEffectiveAddress(this, A, DstSize, false), DstSize);
++    return;
+   }
+
+   auto Src = LoadSourceGPR_WithOpSize(Op, Op->Src[0], SrcSize, Op->Flags, {.LoadData = false, .AllowUpperGarbage = SrcSize > DstSize});
