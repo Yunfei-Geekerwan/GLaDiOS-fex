@@ -1,0 +1,293 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/Core.cpp
+@@ -2429,7 +2429,7 @@
+     FEXCore::Utils::WritePriorityMutex::IosAdjustUnpublishedCompileDepth(-1);
+   }
+ #endif
+-  auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
++  auto CodePtr = CompiledCode.FindEntry(GuestRIP);
+   /* iOS-Madeira diag (Thumper desktop ILL 2026-07-06): three crashes branched
+    * to BlockTail+0x18 instead of a code entry — the published entry itself
+    * was wrong. Validate every entry against the block layout at publication
+@@ -2520,8 +2520,15 @@
+     // contain code, inform the frontend so it can setup SMC detection.
+     auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+     CodePages = GuestToHostMap::BlockPages {BlockInfo->CodePages};
+-    for (auto CodePage : BlockInfo->CodePages) {
+-      if (Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
++    // External page notifications can re-enter the decoder. Keep pages
++    // and all entries needed after the first notification in owned storage.
++    Frontend::DecodedAddresses SavedEntries;
++    if (CodePages.size() > 1) {
++      SavedEntries = BlockInfo->EntryPoints;
++    }
++    const auto& Entries = CodePages.size() > 1 ? SavedEntries : BlockInfo->EntryPoints;
++    for (auto CodePage : CodePages) {
++      if (Thread->LookupCache->AddBlockExecutableRange(Thread, Entries, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+         SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+       }
+     }
+@@ -2623,7 +2630,7 @@
+     return 0;
+   }
+   auto [CompiledCode, DebugData, StartAddr, Length, _] = CompileCode(Thread, GuestRIP, 1);
+-  auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
++  auto CodePtr = CompiledCode.FindEntry(GuestRIP);
+   if (CodePtr == nullptr) {
+     return 0;
+   }
+--- a/FEX/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEX/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -15,8 +15,9 @@
+ #include <FEXCore/fextl/memory.h>
+ #include <FEXCore/fextl/string.h>
+ #include <FEXCore/fextl/vector.h>
+-#include <FEXCore/fextl/map.h>
+-
++
++#include <algorithm>
++#include <utility>
+ #include <cstdint>
+ #ifdef FEX_IOS_HOST
+ #include <atomic>
+@@ -64,7 +65,33 @@
+     struct CompiledCode {
+       // Where this code block begins.
+       uint8_t* BlockBegin;
+-      fextl::map<uint64_t, uint8_t*> EntryPoints;
++      using Entry = std::pair<uint64_t, uint8_t*>;
++      fextl::vector<Entry> EntryPoints;
++
++      // The emitter normally visits entries in ascending guest order.
++      // Preserve the first mapping on duplicates and retain sorted order
++      // for publication and serialization, even for out-of-order IR.
++      void AddEntry(uint64_t RIP, uint8_t* Host) {
++        if (EntryPoints.empty() || EntryPoints.back().first < RIP) {
++          EntryPoints.emplace_back(RIP, Host);
++          return;
++        }
++        auto It = std::lower_bound(EntryPoints.begin(), EntryPoints.end(), RIP,
++                                   [](const Entry& Row, uint64_t PC) { return Row.first < PC; });
++        // The last key is at least RIP, so the lower bound is in range.
++        if (It->first != RIP) {
++          EntryPoints.emplace(It, RIP, Host);
++        }
++      }
++
++      uint8_t* FindEntry(uint64_t RIP) const {
++        if (!EntryPoints.empty() && EntryPoints.front().first == RIP) {
++          return EntryPoints.front().second;
++        }
++        auto It = std::lower_bound(EntryPoints.begin(), EntryPoints.end(), RIP,
++                                   [](const Entry& Row, uint64_t PC) { return Row.first < PC; });
++        return It != EntryPoints.end() && It->first == RIP ? It->second : nullptr;
++      }
+       // The total size of the codeblock from [BlockBegin, BlockBegin+Size).
+       size_t Size;
+       // Offset of BlockBegin from the start of the CodeBuffer it lives in
+--- a/FEX/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEX/FEXCore/Source/Interface/Core/Frontend.h
+@@ -11,6 +11,7 @@
+ #include <FEXCore/fextl/vector.h>
+ #include <FEXCore/fextl/robin_map.h>
+
++#include <algorithm>
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
+@@ -21,6 +22,54 @@
+ }
+
+ namespace FEXCore::Frontend {
++// Collect decoder addresses without allocating a tree node per call.
++// Order and deduplicate on return, including the pause/resume boundary.
++class DecodedAddresses {
++  fextl::vector<uint64_t> Rows;
++  bool Unordered {};
++
++public:
++  auto begin() const { return Rows.begin(); }
++  auto end() const { return Rows.end(); }
++  size_t size() const { return Rows.size(); }
++  bool contains(uint64_t Address) const { return std::binary_search(begin(), end(), Address); }
++
++  void clear() {
++    Rows.clear();
++    Unordered = false;
++    if (Rows.capacity() > 1024) [[unlikely]] {
++      fextl::vector<uint64_t> {}.swap(Rows);
++    }
++  }
++
++  void Reset(uint64_t Address) {
++    clear();
++    Rows.push_back(Address);
++  }
++
++  void Add(uint64_t Address) {
++    if (!Rows.empty()) {
++      if (Address == Rows.back()) {
++        return;
++      }
++      if (Address < Rows.back()) {
++        Unordered = true;
++      }
++    }
++    Rows.push_back(Address);
++  }
++
++  void Finish() {
++    if (Unordered) {
++      // An explicit comparator keeps the other numeric sort instantiations
++      // out of the statically linked Windows modules.
++      std::sort(Rows.begin(), Rows.end(), [](uint64_t A, uint64_t B) { return A < B; });
++      Rows.erase(std::unique(Rows.begin(), Rows.end()), Rows.end());
++      Unordered = false;
++    }
++  }
++};
++
+ class Decoder final {
+ public:
+   enum class DecodedBlockStatus {
+@@ -60,8 +109,8 @@
+     uint64_t TotalInstructionCount;
+     bool Is64BitMode {};
+     fextl::vector<DecodedBlocks> Blocks;
+-    fextl::set<uint64_t> EntryPoints;
+-    fextl::set<uint64_t> CodePages; // Start addresses of all pages touching the block
++    DecodedAddresses EntryPoints;
++    DecodedAddresses CodePages; // Start addresses of all pages touching the block
+   };
+
+   Decoder(FEXCore::Core::InternalThreadState* Thread);
+--- a/FEX/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1180,7 +1180,7 @@
+     }
+
+     AddBranchTarget(InstEnd);
+-    BlockInfo.EntryPoints.emplace(InstEnd);
++    BlockInfo.EntryPoints.Add(InstEnd);
+     return;
+   }
+
+@@ -1730,12 +1730,12 @@
+
+       if (OpMinPage != CurrentCodePage) {
+         CurrentCodePage = OpMinPage;
+-        BlockInfo.CodePages.insert(CurrentCodePage);
++        BlockInfo.CodePages.Add(CurrentCodePage);
+       }
+
+       if (OpMaxPage != CurrentCodePage) {
+         CurrentCodePage = OpMaxPage;
+-        BlockInfo.CodePages.insert(CurrentCodePage);
++        BlockInfo.CodePages.Add(CurrentCodePage);
+       }
+
+       LastFieldReadSize = 0;
+@@ -1858,6 +1858,8 @@
+     }
+   }
+
++  BlockInfo.EntryPoints.Finish();
++  BlockInfo.CodePages.Finish();
+   if (Paused) {
+     return;
+   }
+@@ -1865,8 +1867,15 @@
+   BlockInfo.TotalInstructionCount = TotalInstructions;
+   /* [iOS-Madeira] verbose Decoder log suppressed */ // LogMan::Msg::IFmt("[iOS] Decoder: Done! TotalInstructions={}, Blocks={}", TotalInstructions, BlockInfo.Blocks.size());
+
++  // Blocks are already ordered. A skipped target can leave an entry
++  // address without a corresponding block, so consume all earlier keys.
++  auto It = BlockInfo.EntryPoints.begin();
++  const auto End = BlockInfo.EntryPoints.end();
+   for (auto& Block : BlockInfo.Blocks) {
+-    Block.IsEntryPoint = BlockInfo.EntryPoints.contains(Block.Entry);
++    while (It != End && *It < Block.Entry) {
++      ++It;
++    }
++    Block.IsEntryPoint = It != End && *It == Block.Entry;
+   }
+
+   // now that multiblock has settled down, remove any branch masks we put down that didn't end the block
+@@ -1902,22 +1911,7 @@
+   LOGMAN_THROW_A_FMT(BlockInfo.Is64BitMode == CTX->Config.Is64BitMode, "Expected operating mode to not change at runtime!");
+
+   EntryPoint = PC;
+-  // Reuse one tree node across decodes. Still reset the whole set when
+-  // the previous block had multiple page references or entry points.
+-  const auto ResetTo = [](fextl::set<uint64_t>& Keys, uint64_t Value) {
+-    if (Keys.empty()) {
+-      Keys.insert(Value);
+-      return;
+-    }
+-    if (Keys.size() == 1 && *Keys.begin() == Value) {
+-      return;
+-    }
+-    auto First = Keys.extract(Keys.begin());
+-    Keys.clear();
+-    First.value() = Value;
+-    Keys.insert(std::move(First));
+-  };
+-  ResetTo(BlockInfo.EntryPoints, PC);
++  BlockInfo.EntryPoints.Reset(PC);
+
+   TotalInstructions = 0;
+
+@@ -1946,7 +1940,7 @@
+
+   CurrentCodePage = PC & FEXCore::Utils::FEX_PAGE_MASK;
+
+-  ResetTo(BlockInfo.CodePages, CurrentCodePage);
++  BlockInfo.CodePages.Reset(CurrentCodePage);
+
+   EntryBlock = true;
+   FinalInstruction = false;
+--- a/FEX/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEX/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -29,2 +29,6 @@
+ #include <mutex>
++
++namespace FEXCore::Frontend {
++class DecodedAddresses;
++}
+
+@@ -324,3 +328,3 @@
+       rv |= CodePage.empty();
+-      if constexpr (std::is_same_v<decltype(Addresses), const fextl::set<uint64_t>&>) {
++      if constexpr (std::is_same_v<decltype(Addresses), const FEXCore::Frontend::DecodedAddresses&>) {
+         const auto Count = Addresses.size();
+@@ -330,9 +334,4 @@
+
+-        // Walk the decoder's tree once. Larger batches need room up front
+-        // to avoid multiple reallocations during one traversal.
+-        if (Count > CodePage.capacity()) CodePage.reserve(CodePage.size() + Count);
+-        for (uint64_t Address : Addresses) CodePage.push_back(Address);
+-      } else {
+-        CodePage.insert(CodePage.end(), Addresses.begin(), Addresses.end());
+-      }
++      }
++      CodePage.insert(CodePage.end(), Addresses.begin(), Addresses.end());
+     }
+--- a/FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1104,4 +1104,5 @@
+   const auto* Header = IR->GetHeader();
++  CodeData.EntryPoints.reserve(std::min<size_t>(Header->BlockCount, 8));
+   const size_t MaxMappings = static_cast<size_t>(Header->NumHostInstructions) + Header->BlockCount;
+-  DebugData->GuestOpcodes.reserve(std::min<size_t>(MaxMappings, 16));
++  DebugData->GuestOpcodes.reserve(std::min<size_t>(MaxMappings, 128));
+   const bool NameSubblocks = CTX->Config.BlockJITNaming();
+@@ -1230,3 +1231,3 @@
+         BindOrRestart(&IsReturnTarget->second);
+-        CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
++        CodeData.AddEntry(BlockStartRIP, GetCursorAddress<uint8_t*>());
+         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});

@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEX/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -67,8 +67,9 @@
+     return {.Raw = R};
+   }
+
+-  bool Trivial() const {
+-    return Raw == 0;
++  bool ReadOnly() const {
++    // Only the read mask (possibly empty) occupies the low byte.
++    return (Raw >> 8) == 0;
+   }
+
+   unsigned Read() const {
+@@ -238,20 +239,24 @@
+     return Block < BlockMap.size();
+   }
+
++  [[gnu::cold, gnu::noinline]] BlockInfo* BadBlock(uint32_t Block) {
++    ++BadIDs;
++    if (FirstBadID == ~0u) {
++      FirstBadID = Block;
++    }
++    if (BadIDReports++ < 4) {
++      LogMan::Msg::EFmt("[dfe-cfg] ml605 OUT-OF-RANGE block id {} (BlockMap.size()={}) "
++                        "rip=0x{:x} -- returning conservative sentinel instead of "
++                        "dereferencing BlockMap.data()+{}",
++                        Block, BlockMap.size(), IR.GetHeader()->OriginalRIP,
++                        (uint64_t)Block * sizeof(BlockInfo));
++    }
++    return &Sentinel;
++  }
++
+   BlockInfo* Get(uint32_t Block) {
+     if (Block >= BlockMap.size()) [[unlikely]] {
+-      ++BadIDs;
+-      if (FirstBadID == ~0u) {
+-        FirstBadID = Block;
+-      }
+-      if (BadIDReports++ < 4) {
+-        LogMan::Msg::EFmt("[dfe-cfg] ml605 OUT-OF-RANGE block id {} (BlockMap.size()={}) "
+-                          "rip=0x{:x} -- returning conservative sentinel instead of "
+-                          "dereferencing BlockMap.data()+{}",
+-                          Block, BlockMap.size(), IR.GetHeader()->OriginalRIP,
+-                          (uint64_t)Block * sizeof(BlockInfo));
+-      }
+-      return &Sentinel;
++      return BadBlock(Block);
+     }
+     return &BlockMap[Block];
+   }
+@@ -643,7 +648,9 @@
+ // be skipped (because it was removed or could not possibly affect flags).
+ bool DeadFlagCalculationEliminination::EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp) {
+   // Can't remove anything used or with side effects.
+-  if (CodeNode->GetUses() > 0 || IR::HasSideEffects(IROp->Op)) {
++  // Both fields are pure lookups in this pass. Avoid a branch on the use count.
++  const uint32_t Side = IR::HasSideEffects(IROp->Op);
++  if ((CodeNode->GetUses() | Side) != 0) {
+     return false;
+   }
+
+@@ -812,7 +819,9 @@
+         Info = ClassifySpecial(IROp);
+       }
+
+-      if (!Info.Trivial()) {
++      if (Info.ReadOnly()) {
++        FlagsRead |= Info.Read();
++      } else {
+         bool Eliminated = false;
+
+         if ((FlagsRead & Info.Write()) == 0) {
