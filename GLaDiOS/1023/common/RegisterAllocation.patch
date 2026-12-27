@@ -1,0 +1,181 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
++++ b/FEX/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+@@ -26,7 +26,7 @@
+ namespace {
+   struct RegisterClassData {
+     uint32_t Available;
+-    uint32_t Count;
++    uint32_t Count {}; // Unregistered classes have no available registers.
+
+     // If bit R of Available is 0, then RegToSSA[R] is the node currently
+     // allocated to R. Else, RegToSSA[R] is UNDEFINED, no need to clear this
+@@ -73,11 +73,13 @@
+   IRListView* IR {};
+   const FEXCore::CPUIDEmu* CPUID {};
+
+-  // Map of nodes to their preferred register, to coalesce load/store reg.
+-  fextl::vector<PhysicalRegister> PreferredReg;
+-
+-  // Map of assigned registers. Does not grow beyond the initial set.
+-  fextl::vector<PhysicalRegister> SSAToReg;
++  // Temporary state indexed by the original SSA node number.
++  struct RegState {
++    PhysicalRegister Preferred {PhysicalRegister::Invalid()};
++    PhysicalRegister Assigned {PhysicalRegister::Invalid()};
++  };
++  static_assert(sizeof(RegState) == 2);
++  fextl::vector<RegState> States;
+
+   // Maps defs to their assigned spill slot + 1, or 0 if not spilled.
+   fextl::vector<unsigned> SpillSlots;
+@@ -141,9 +143,9 @@
+
+   bool IsInRegisterFile(Ref Node) const {
+     auto ID = IR->GetID(Node).Value;
+-    LOGMAN_THROW_A_FMT(ID < SSAToReg.size(), "Only old nodes looked up");
+-
+-    const PhysicalRegister Reg = SSAToReg[ID];
++    LOGMAN_THROW_A_FMT(ID < States.size(), "Only old nodes looked up");
++
++    const PhysicalRegister Reg = States[ID].Assigned;
+     const RegisterClassData* Class = GetClass(Reg);
+
+     return (Class->Available & GetRegBits(Reg)) == 0 && Class->RegToSSA[Reg.Reg] == Node;
+@@ -172,7 +174,7 @@
+         auto V = I->Args[s];
+         V.ClearKill();
+
+-        if (IsValidArg(V) && SSAToReg[V.ID().Value] == Reg) {
++        if (IsValidArg(V) && States[V.ID().Value].Assigned == Reg) {
+           return true;
+         }
+       }
+@@ -294,7 +296,7 @@
+
+     foreach_bit(i, Allocated) {
+       Ref Node = Class->RegToSSA[i];
+-      auto Reg = SSAToReg[IR->GetID(Node).Value];
++      auto Reg = States[IR->GetID(Node).Value].Assigned;
+
+       LOGMAN_THROW_A_FMT(Node != nullptr, "Invariant3");
+       LOGMAN_THROW_A_FMT(Reg.Reg == i, "Invariant4");
+@@ -319,7 +321,7 @@
+
+     LOGMAN_THROW_A_FMT(Candidate != nullptr, "must've found something..");
+
+-    PhysicalRegister Reg = SSAToReg[IR->GetID(Candidate).Value];
++    PhysicalRegister Reg = States[IR->GetID(Candidate).Value].Assigned;
+     LOGMAN_THROW_A_FMT(Reg.Reg == BestReg, "Invariant6");
+
+     IROp_Header* Header = IR->GetOp<IROp_Header>(Candidate);
+@@ -356,8 +358,8 @@
+     Class->RegToSSA[Reg.Reg] = Node;
+
+     uint32_t Index = IR->GetID(Node).Value;
+-    if (Index < SSAToReg.size()) {
+-      SSAToReg[Index] = Reg;
++    if (Index < States.size()) {
++      States[Index].Assigned = Reg;
+     }
+   }
+
+@@ -375,12 +377,12 @@
+   }
+
+   // Assign a register for a given Node, spilling if necessary.
+-  void AssignReg(IROp_Header* IROp, IROp_CodeBlock* Block, Ref CodeNode, IROp_Header* Pivot) {
++  [[clang::always_inline]] void AssignReg(IROp_Header* IROp, IROp_CodeBlock* Block, Ref CodeNode, IROp_Header* Pivot) {
+     const uint32_t Node = IR->GetID(CodeNode).Value;
+
+     // Prioritize preferred registers.
+-    if (Node < PreferredReg.size()) {
+-      if (PhysicalRegister Reg = PreferredReg[Node]; !Reg.IsInvalid()) {
++    if (Node < States.size()) {
++      if (PhysicalRegister Reg = States[Node].Preferred; !Reg.IsInvalid()) {
+         RegisterClassData* Class = GetClass(Reg);
+         uint32_t RegBits = GetRegBits(Reg);
+
+@@ -481,7 +483,7 @@
+   return IROp->Op == OP_CONSTANT && IROp->C<IROp_Constant>()->Constant == 0;
+ }
+
+-bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp) {
++[[clang::always_inline]] inline bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp) {
+   auto LastOp = IR->GetOp<IROp_Header>(LastNode);
+
+   if (IROp->Op == OP_PUSH && LastOp->Op == OP_PUSH) {
+@@ -559,8 +561,7 @@
+   auto IR_ = IREmit->ViewIR();
+   IR = &IR_;
+
+-  PreferredReg.resize(IR->GetSSACount(), PhysicalRegister::Invalid());
+-  SSAToReg.resize(IR->GetSSACount(), PhysicalRegister::Invalid());
++  States.resize(IR->GetSSACount());
+   Seen.resize(IR->GetSSACount(), false);
+
+   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+@@ -619,31 +620,24 @@
+         auto [CodeNode, IROp] = CodeLast();
+         // End of iteration gunk
+
+-        // Record preferred registers for SRA. We also record the Node accessing
+-        // each register, used below. Since we initialized Class->Available,
+-        // RegToSSA is otherwise undefined so we can stash our temps there.
++        // Record the SSA value of the nearest access. DecodeSRANode
++        // ignores kill bits added on this walk. All registers are still
++        // available, so the forward pass can reuse RegToSSA normally.
+         if (auto Node = DecodeSRANode(IROp, CodeNode); Node != nullptr) {
+           auto Reg = DecodeSRAReg(IROp, CodeNode);
+
+-          PreferredReg[IR->GetID(Node).Value] = Reg;
+-          GetClass(Reg)->RegToSSA[Reg.Reg] = CodeNode;
++          States[IR->GetID(Node).Value].Preferred = Reg;
++          GetClass(Reg)->RegToSSA[Reg.Reg] = Node;
+         }
+
+         // Coalescing an SRA store is equivalent to hoisting the store,
+         // implying write-after-write and read-after-write hazards. We can only
+         // coalesce if there is no intervening load/store.
+         //
+-        // Since we're walking backwards, RegToSSA tracks
+-        // the first load/store after CodeNode. That first instruction is the
+-        // store in question iff there is no intervening load/store.
+-        //
+-        // Reset PreferredReg if that is not the case, ensuring SRA correctness.
+-        if (auto Reg = PreferredReg[IR->GetID(CodeNode).Value]; !Reg.IsInvalid()) {
+-          auto Node = GetClass(Reg)->RegToSSA[Reg.Reg];
+-          IROp_Header* Header = IR->GetOp<IROp_Header>(Node);
+-
+-          if (CodeNode != DecodeSRANode(Header, Node)) {
+-            PreferredReg[IR->GetID(CodeNode).Value] = PhysicalRegister::Invalid();
++        // A different value at the next access prevents coalescing.
++        if (auto Reg = States[IR->GetID(CodeNode).Value].Preferred; !Reg.IsInvalid()) {
++          if (CodeNode != GetClass(Reg)->RegToSSA[Reg.Reg]) {
++            States[IR->GetID(CodeNode).Value].Preferred = PhysicalRegister::Invalid();
+           }
+         }
+
+@@ -760,7 +754,7 @@
+         IROp->Args[s].ClearKill();
+         Ref Node = IR->GetNode(IROp->Args[s]);
+         auto ID = IR->GetID(Node).Value;
+-        auto Reg = SSAToReg[ID];
++        auto Reg = States[ID].Assigned;
+
+         if (!Reg.IsInvalid()) {
+           if (Kill) {
+@@ -794,8 +788,7 @@
+     }
+   }
+
+-  PreferredReg.clear();
+-  SSAToReg.clear();
++  States.clear();
+   SpillSlots.clear();
+   NextUses.clear();
+   Seen.clear();
