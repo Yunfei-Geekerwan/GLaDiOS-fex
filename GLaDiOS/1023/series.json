@@ -53,7 +53,7 @@
         "FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp": "0736d9f4767708ce29115f304a9f95ecf62ddd3f44ecf0ad755e5336b6772989",
         "FEX/FEXCore/Source/Interface/Core/LookupCache.cpp": "8aa4469a26c7132c2d6c8984331402302b77343de20d6952cfa3486ae5396c06",
         "FEX/FEXCore/Source/Interface/Core/LookupCache.h": "a3cadc4038bbb6b8b3b4e516821554b747622fa52170689b354c07e3676672aa",
-        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp": "2af002c1a55fe369daa033649dc8d2fd1b28c6f53cb6127a2105844f80b73b1a",
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp": "a591cbcebdf82846df5969b262d81cb27e09ed9b2e4f3c4b4c4d2dbb51acc35c",
         "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h": "642ec205621cdcb27560a09cdd5faa605f8c1f4224dab789acc77d890998b2b9",
         "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp": "c0fb35131f2f85ac652f18e9b6fa875bb666b0b2dd9f7cf6f43408694a554678",
         "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp": "2ec6ce6411aadda82f501d1fc7dc4ee68c0d6978fff36ca35fdf9da31848300b",
@@ -147,7 +147,7 @@
     }
   },
   "sha256": {
-    "arm64ec/LEA.patch": "613baebcaebea52945937bea9b278ad1227a6a7e3414fd74ce04c87feb1633f9",
+    "arm64ec/LEA.patch": "f717a7dad033d7c55c5c79fa6698b0020617df5bb4fdf9e22eac5dbcbbbfad94",
     "arm64ec/Module.patch": "15f67a24f75bd99b5eba1656a9a6268ee476c82d357d245a26466a72e9e5db1c",
     "common/Bitfields.patch": "d2c5d7d69a19475461d8a1fc0e289c1136bea27a4ddf24aa74c29192b56a7f8e",
     "common/BlockLinks.patch": "a7829c7a08ea4d07bd5d2014765a22ffb2860881f9878ceacf0920fb8225b164",
