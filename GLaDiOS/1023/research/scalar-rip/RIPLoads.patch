@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS changes with the Madeira Converter Exception. See legal/LICENSE-EXCEPTION.md.
+# Preserve upstream FEX and Madeira notices.
+
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -4155,6 +4155,7 @@
+ void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks,
+                                       uint32_t NumInstructions, bool _Is64BitMode, bool MonoBackpatcherBlock) {
+   Entry = RIP;
++  RIPLoad.Base = nullptr;
+   AnalyzeScalarMerges = false;
+ #if defined(FEX_IOS_HOST) && defined(_WIN32)
+   {
+@@ -4604,7 +4605,37 @@
+ Ref OpDispatchBuilder::LoadSource_WithOpSize(RegClass Class, const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand,
+                                              IR::OpSize OpSize, uint32_t Flags, const LoadSourceOptions& Options) {
+   auto [Align, LoadData, ForceLoad, AccessType, AllowUpperGarbage] = Options;
+-  AddressMode A = DecodeAddress(Op, Operand, AccessType, true /* IsLoad */);
++  // GLaDiOS: the base is the only value reused. Keep each read in its
++  // original position with its original access width and memory policy.
++  AddressMode A {};
++  if (Operand.IsRIPRelative() && Class == RegClass::FPR && Is64BitMode && CTX->HostFeatures.FoldRIPLoads &&
++      !Operand.Data.RIPLiteral.PatchableDisp && !(Op->Flags & (X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE | X86Tables::DecodeFlags::FLAG_SEGMENTS)) &&
++      LoadData && !ForceLoad && AccessType == MemoryAccessType::DEFAULT && !IosXl.On && !IsTSOEnabled(Class) &&
++      !Thread->CurrentFrame->State.Dr7 && !Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] &&
++      !CTX->CodeMapWriter && !CTX->DiskCache.IsReadingDiskCache() && !CTX->RequiresRelocatableConstants() &&
++      (OpSize == OpSize::i32Bit || OpSize == OpSize::i64Bit || OpSize == OpSize::i128Bit)) {
++    const auto Disp = static_cast<int32_t>(Operand.Data.RIPLiteral.Value);
++    const uint64_t Address = Op->PC + Op->InstSize + Disp;
++    const auto Diff = static_cast<int64_t>(Address - RIPLoad.Address);
++    const auto Bytes = IR::OpSizeToSize(OpSize);
++    A.AddrSize = OpSize::i64Bit;
++    // Only accept immediate offsets encodable by LDUR or LDR. Bound
++    // live range growth to protect GPR-constrained code from spills.
++    if (RIPLoad.Base && RIPLoad.Block == GetCurrentBlock() && RegCache.Index - RIPLoad.Instruction <= 16 &&
++        ((Diff >= -256 && Diff <= 255) || (Diff > 0 && Diff % Bytes == 0 && Diff / Bytes <= 4095))) {
++      A.Base = RIPLoad.Base;
++      A.Offset = Diff;
++    } else {
++      // Split a naturally aligned address into a 4 KiB base and its low
++      // bits. This is only an encoding choice, independent of host pages.
++      const auto Low = static_cast<int64_t>(Address & 4095);
++      A.Offset = Low % Bytes == 0 ? Low : 0;
++      A.Base = GetRelocatedPC(Op, static_cast<int64_t>(Disp) - A.Offset);
++      RIPLoad = {A.Base, GetCurrentBlock(), Address - A.Offset, RegCache.Index};
++    }
++  } else {
++    A = DecodeAddress(Op, Operand, AccessType, true /* IsLoad */);
++  }
+
+   Ref Result {};
+   if (Operand.IsGPR()) {
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1282,6 +1282,7 @@
+         DefIndex = 0;
+       }
+       RegCache.Index = 0;
++      RIPLoad.Base = nullptr;
+     }
+
+     if (!MMXOnly) {
+@@ -2185,6 +2186,13 @@
+     // The index of the current instruction in the current block.
+     uint32_t Index;
+   } RegCache {};
++
++  struct {
++    Ref Base {};
++    Ref Block {};
++    uint64_t Address {};
++    uint32_t Instruction {};
++  } RIPLoad;
+
+   void InvalidateReg(uint8_t Index) {
+     uint64_t Bit = (1ull << (uint64_t)Index);
