@@ -1,0 +1,165 @@
+{
+  "format": 1,
+  "archive": "7a91b603eff7871b8a7489ad6649c9c83a8e58c719de99939de9607263fb1f4b",
+  "targets": {
+    "arm64ec": {
+      "series": [
+        "IRPasses.patch",
+        "AddressTables.patch",
+        "Branches.patch",
+        "Instructions.patch",
+        "ARM64EC.patch",
+        "ZeroScrub.patch",
+        "Emission.patch",
+        "ScalarLanes.patch",
+        "ScalarMask.patch",
+        "ScalarMaskEC.patch"
+      ],
+      "inputs": {
+        "FEX/FEXCore/Source/CMakeLists.txt": "c2f45d163f0c67ddbda2768a0e2867bb0b9c848372cfdb79b2669fe1ae8ce807",
+        "FEX/FEXCore/Source/Interface/Context/Context.h": "b832cd0640c598b0f9bb09e1c8a169d05af51f92072fa293e094c82f9c2d7075",
+        "FEX/FEXCore/Source/Interface/Core/CPUBackend.h": "d95b1623bb3d6f65bc6935103399fdab6d329fcf9020b71bc28b294d16a5051b",
+        "FEX/FEXCore/Source/Interface/Core/Core.cpp": "309a1f6fa52705396210b430ba02140f7b426aa8cae224d21533ae6a1a0e1d79",
+        "FEX/FEXCore/Source/Interface/Core/Frontend.cpp": "ee21bd12c5bd07bf037bc3d6cb99c877b5b8585d615de1d5570d08c0ac832c50",
+        "FEX/FEXCore/Source/Interface/Core/Frontend.h": "badc646e0ee64130954e3095f48a4080473456b6beb903ff0c25edfb08578a1a",
+        "FEX/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp": "328e04c82aa6beaccac98615ba55e077b79b9c27893c772a8c7adf86e9601270",
+        "FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp": "535b3b10546a3476341cb9a9d9590bf2ba52093a6435656f169b2834723e5bbf",
+        "FEX/FEXCore/Source/Interface/Core/JIT/JITClass.h": "91e26218b7d46a8512c614fb06a2d2a956b2cfcbb06389554dc244de8d758505",
+        "FEX/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp": "a05311fe9e41bd4a7b55ec8427a032c1bd781d841375025505eac7ab99d126a9",
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp": "b66879f3d109addedffcdb1d11865d7dbe60cfe9aca69fb890427d2f84c2416d",
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h": "98a7e383450aebf582797d2f4995c4e529b1fcaee118c7eb1c88e4ecf68f51f4",
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp": "4a61f531accdfe67cc67241598e370565232507a631e845ff114fa5dd470f5d7",
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp": "87ce6b172373b33be64bfa6c17608932d01ab7cb6ae99aa37607ec6f50b2f9d5",
+        "FEX/FEXCore/Source/Interface/IR/IR.h": "48ae717896999dea9cc4648327051b3c18b931ae30b0aa0fc507b00046fafe7a",
+        "FEX/FEXCore/Source/Interface/IR/IREmitter.h": "f37e4cecf8fbb1c7318bd88e7f1a8afb656c4dfaee57b5a6a11eee82aefdb958",
+        "FEX/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp": "c5fe768fc043697d8a2cc4c72e9dcf2f4e604945e4d4fb1b36d7a435fb2ad6ba",
+        "FEX/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp": "45dfeac1c3ad21863328f5b5e3bf8cacc2fbc71aedc0bd43bf9dca9b7f82776a",
+        "FEX/FEXCore/include/FEXCore/Core/HostFeatures.h": "365bd0520f09f6fe9a08c09a9ad01a048ac13e83dfcafb6ec1225701a966d5e0",
+        "FEX/FEXCore/include/FEXCore/Utils/AllocatorHooks.h": "734ff011c593952dbdb8eb223d83f2630e9f9713f001c27e662edcde4598c0ff",
+        "FEX/Source/Windows/ARM64EC/Module.cpp": "0f4e917e958ee22f7d05ec3814114cae8f06567be707d7bb7cb7098ef5e6e260"
+      },
+      "outputs": {
+        "FEX/FEXCore/Source/CMakeLists.txt": "da8acbb06cea0a60c1b63b6f22ff0eac7e3c12a0367e85aba6cde4bc21dfc663",
+        "FEX/FEXCore/Source/Interface/Context/Context.h": "c71b6dd8bf355ded8f532a12d311efa99a8487e0df428fa793811f952cce1eee",
+        "FEX/FEXCore/Source/Interface/Core/CPUBackend.h": "c812daa243c1d04971d78b22835ffca6e66ec1dbc17b4eaf400637a33ab4928c",
+        "FEX/FEXCore/Source/Interface/Core/Core.cpp": "3e64d28e24f53a9b5be839e71ab9f3cda00d6ff9cb80ab7df3635df49928d7ce",
+        "FEX/FEXCore/Source/Interface/Core/Frontend.cpp": "14d61100734782e0f3faf22b3c0c06e9ee28085e5e6d4ca413a2d14d4c49e278",
+        "FEX/FEXCore/Source/Interface/Core/Frontend.h": "64852b7e623f8af2672927f39523a7dde583e29ca2993981cac5686410df725f",
+        "FEX/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp": "56be1096d0262ecc933e8b3ecf190116ea1b75e083ffe0ea73eea5a62a350e30",
+        "FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp": "389e06c3242b7f78a3a09a6c3b7f1d647829084099deb54c70c549648febde91",
+        "FEX/FEXCore/Source/Interface/Core/JIT/JITClass.h": "c8cfabdaa4d1958ab132f8da4f7cfe65f3539369952807477bd8fbe0457ba6b1",
+        "FEX/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp": "000673816bbd39f305b05483dd0cf39f8f28ffa8089f51d62418722a5c92fc65",
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp": "900f3d7e749ed0ee0e3febd0597ca985620ea8d4865afffd196bc70293e551f8",
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h": "344a8b73fefd570ede71ef1564fed06c04cdb80f0f9edde788d455a23d5cb529",
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp": "2714a376b654caacb587ec4bf0ee7b57f5f7a4c4707cb6bb852a981b50ca1a7f",
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp": "136a81e1c57d1d2cebb0c65f4ed4dcf0945e4ca67a4c52b6a8bdd9203242c0db",
+        "FEX/FEXCore/Source/Interface/IR/IR.h": "ada27786a659673c84fea1e7afe034c90492517b1eb3a5308eb9adab57abfef0",
+        "FEX/FEXCore/Source/Interface/IR/IREmitter.h": "fbc4b7c7e4032991a332f4a0751e31292671ad9d9eee9774e54f362ff796116e",
+        "FEX/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp": "ff6468124e750b2b83cfbbb493e861f4293bf0bba5140328517987bc18c5e013",
+        "FEX/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp": "cc4bc4203ac0348c2afac4c688047b62f92fcc2c7681a7741ebace827b0d6091",
+        "FEX/FEXCore/include/FEXCore/Core/HostFeatures.h": "829cabfe5275c388abdfcb88ab85eea602102d1fec5f33c34ae2386a345ad3e1",
+        "FEX/FEXCore/include/FEXCore/Utils/AllocatorHooks.h": "9b3293ead28061db5e3085e06c47a7cc892ea2a16d87db43f1b348f286654930",
+        "FEX/Source/Windows/ARM64EC/Module.cpp": "7dbb4857531e7bb06ba688dce3d2177abf047851bdd2c7261833820278cb7703"
+      }
+    },
+    "wow64": {
+      "series": [
+        "IRPasses.patch",
+        "AddressTables.patch",
+        "Branches.patch",
+        "Instructions.patch",
+        "WoW64.patch",
+        "ZeroScrub.patch",
+        "Emission.patch",
+        "ScalarLanes.patch",
+        "ScalarMask.patch",
+        "ScalarMaskWoW.patch"
+      ],
+      "inputs": {
+        "FEX/FEXCore/Source/CMakeLists.txt": "c2f45d163f0c67ddbda2768a0e2867bb0b9c848372cfdb79b2669fe1ae8ce807",
+        "FEX/FEXCore/Source/Interface/Context/Context.h": "a1a77dd4e8f8a400614fc3cc414e1925492cf0e9409bc4e3bc0e83797d6ad613",
+        "FEX/FEXCore/Source/Interface/Core/CPUBackend.h": "d95b1623bb3d6f65bc6935103399fdab6d329fcf9020b71bc28b294d16a5051b",
+        "FEX/FEXCore/Source/Interface/Core/Core.cpp": "65cd735c46e1502fd2c05cb4bd6d38ab7b0debe6a82ed95d9cbe1594530bce3e",
+        "FEX/FEXCore/Source/Interface/Core/Frontend.cpp": "ee21bd12c5bd07bf037bc3d6cb99c877b5b8585d615de1d5570d08c0ac832c50",
+        "FEX/FEXCore/Source/Interface/Core/Frontend.h": "badc646e0ee64130954e3095f48a4080473456b6beb903ff0c25edfb08578a1a",
+        "FEX/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp": "757ef471074cab0b1c1ebb9f414be98b61f79dc4f7097cbcffed5318031d2bb0",
+        "FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp": "7b2fa817d895b07a053dc25b81287f22b1d1b9f13913b7f2eafe273208b9b33c",
+        "FEX/FEXCore/Source/Interface/Core/JIT/JITClass.h": "de0bffc2714f4d25b092022a86904aa8debe4f8fdf49674922e718a4da1d17a2",
+        "FEX/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp": "a05311fe9e41bd4a7b55ec8427a032c1bd781d841375025505eac7ab99d126a9",
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp": "b66879f3d109addedffcdb1d11865d7dbe60cfe9aca69fb890427d2f84c2416d",
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h": "e185c5a404647c6f77256f15311b18e9a6c3a5265ce8dca1f83724b23529ec53",
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp": "4a61f531accdfe67cc67241598e370565232507a631e845ff114fa5dd470f5d7",
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp": "87ce6b172373b33be64bfa6c17608932d01ab7cb6ae99aa37607ec6f50b2f9d5",
+        "FEX/FEXCore/Source/Interface/IR/IR.h": "48ae717896999dea9cc4648327051b3c18b931ae30b0aa0fc507b00046fafe7a",
+        "FEX/FEXCore/Source/Interface/IR/IREmitter.h": "f37e4cecf8fbb1c7318bd88e7f1a8afb656c4dfaee57b5a6a11eee82aefdb958",
+        "FEX/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp": "c5fe768fc043697d8a2cc4c72e9dcf2f4e604945e4d4fb1b36d7a435fb2ad6ba",
+        "FEX/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp": "45dfeac1c3ad21863328f5b5e3bf8cacc2fbc71aedc0bd43bf9dca9b7f82776a",
+        "FEX/FEXCore/include/FEXCore/Core/HostFeatures.h": "365bd0520f09f6fe9a08c09a9ad01a048ac13e83dfcafb6ec1225701a966d5e0",
+        "FEX/FEXCore/include/FEXCore/Utils/AllocatorHooks.h": "734ff011c593952dbdb8eb223d83f2630e9f9713f001c27e662edcde4598c0ff",
+        "FEX/Source/Windows/WOW64/Module.cpp": "f3ae0d0d51a47616c53b39468f37ed349b2ec7bf5319840f3d010f5f63503371"
+      },
+      "outputs": {
+        "FEX/FEXCore/Source/CMakeLists.txt": "da8acbb06cea0a60c1b63b6f22ff0eac7e3c12a0367e85aba6cde4bc21dfc663",
+        "FEX/FEXCore/Source/Interface/Context/Context.h": "ff52e71feb177f0354297f9c77fb9cca437ac1621f5e193a599acf5bd042f635",
+        "FEX/FEXCore/Source/Interface/Core/CPUBackend.h": "c812daa243c1d04971d78b22835ffca6e66ec1dbc17b4eaf400637a33ab4928c",
+        "FEX/FEXCore/Source/Interface/Core/Core.cpp": "1a39016ca13cedc88c9c05c71098145b1efaabe73808013980fd30e04c332b15",
+        "FEX/FEXCore/Source/Interface/Core/Frontend.cpp": "14d61100734782e0f3faf22b3c0c06e9ee28085e5e6d4ca413a2d14d4c49e278",
+        "FEX/FEXCore/Source/Interface/Core/Frontend.h": "64852b7e623f8af2672927f39523a7dde583e29ca2993981cac5686410df725f",
+        "FEX/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp": "a90bba895e030dea9ae48603f97ad221e2ce58592ad8caf3c5f6c1b8653d232f",
+        "FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp": "3a859242ce8dd381ca8cb0b5a7435d205f25222c69d8ba0e185dbcf7e6711ff9",
+        "FEX/FEXCore/Source/Interface/Core/JIT/JITClass.h": "6534d89db5c23fa48585d992fa7d241d27f3bbc85d6041ee9bf2611dade1b845",
+        "FEX/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp": "000673816bbd39f305b05483dd0cf39f8f28ffa8089f51d62418722a5c92fc65",
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp": "6df90e405ffad030f2626546c5955918d6ca33c0954f9ecedfa85d459dfe6b3f",
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h": "6b8902f76287abf708f0151dc2d395e8b0d5f1a82f4cee228f93e2ba385a6a51",
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/AVX_128.cpp": "2714a376b654caacb587ec4bf0ee7b57f5f7a4c4707cb6bb852a981b50ca1a7f",
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp": "136a81e1c57d1d2cebb0c65f4ed4dcf0945e4ca67a4c52b6a8bdd9203242c0db",
+        "FEX/FEXCore/Source/Interface/IR/IR.h": "ada27786a659673c84fea1e7afe034c90492517b1eb3a5308eb9adab57abfef0",
+        "FEX/FEXCore/Source/Interface/IR/IREmitter.h": "fbc4b7c7e4032991a332f4a0751e31292671ad9d9eee9774e54f362ff796116e",
+        "FEX/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp": "ff6468124e750b2b83cfbbb493e861f4293bf0bba5140328517987bc18c5e013",
+        "FEX/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp": "cc4bc4203ac0348c2afac4c688047b62f92fcc2c7681a7741ebace827b0d6091",
+        "FEX/FEXCore/include/FEXCore/Core/HostFeatures.h": "0077237c8d682b53d3f1e3eb0bce4a6912288b5bd3e8b6a39b1632166ef66403",
+        "FEX/FEXCore/include/FEXCore/Utils/AllocatorHooks.h": "9b3293ead28061db5e3085e06c47a7cc892ea2a16d87db43f1b348f286654930",
+        "FEX/Source/Windows/WOW64/Module.cpp": "25574e1d77ca237c1810f9c69893d6164946b8e40a19f125b2f94e541123d59e"
+      }
+    }
+  },
+  "darwin": {
+    "arm64ec": {
+      "series": [
+        "Darwin.patch"
+      ],
+      "inputs": {
+        "FEX/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp": "e365abb7d46f59001d64fdd9404e0e96b56da4676544cc5f85b2ca93d4c1c72d"
+      },
+      "outputs": {
+        "FEX/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp": "533e958c8a63e1e863156ab0a7c79f1e266d54482a7648ff1f81f2924d37532e"
+      }
+    },
+    "wow64": {
+      "series": [
+        "Darwin.patch"
+      ],
+      "inputs": {
+        "FEX/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp": "da340be82689788ef8f7b65cbb6f97d5e5d034a7f30c749f2c3b67401cc164c8"
+      },
+      "outputs": {
+        "FEX/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp": "da294fbaf9789eda364c917e981f0cd10db0eca5a0907090a0464d563c6edf61"
+      }
+    }
+  },
+  "sha256": {
+    "ARM64EC.patch": "e546b4efc0522d4051033735c1a6f1a850a3135a952288315a8dbcc1258e8a7b",
+    "AddressTables.patch": "71a169d108495da872f82f35f6ce7060583021b748e5219eb6cfdd5f6e6af6b8",
+    "Branches.patch": "3b2b3e586ee1193a08c9c2d72359467cd46beefc3ca5a4c980dc4d428f76f58c",
+    "Darwin.patch": "d02e54aa1e41648d718f9e545a2fb070060391236980824698f819fc6f812c15",
+    "Emission.patch": "358656ce86671d6c123ff9e70887ea605a3405576eb23580f300f71b30220df7",
+    "IRPasses.patch": "6ad0d78122410e23467cd7ec8a39f899ac6d28eec6cd371f005cac336c8f7fb8",
+    "Instructions.patch": "a710853d6bbcdd4394f56ca8fd09ab5ed3d411c23372e4d0a2e8d4f4427b81c5",
+    "ScalarLanes.patch": "8fa050ca977bf57e57aa54b5505bcfa5c50fbbfed1436ce877ebf7faf4c606e5",
+    "ScalarMask.patch": "d775a29beeb964f52452f68727e99e65910c02178710c13e8ac230bfa05805db",
+    "ScalarMaskEC.patch": "2619d1b1bc9bffdd12ed0edf675ddc93cdd3479644a1ff65651809aba5cbd970",
+    "ScalarMaskWoW.patch": "bdbc03c77b8ef58119ae8ca3f7bf5987e824a33c57599d5c01f0a17216f83f02",
+    "WoW64.patch": "e8488e5a191428733122ff39b193d151b2b5c5cddb217f1209e85367e28754b8",
+    "ZeroScrub.patch": "8ba2333c903256f6cd6257bb348a3713ec513dafe58a07573c009ffec9c3d5e6"
+  }
+}

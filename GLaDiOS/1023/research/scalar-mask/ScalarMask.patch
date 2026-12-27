@@ -1,0 +1,254 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS changes with the Madeira Converter Exception. See legal/LICENSE-EXCEPTION.md.
+# Preserve upstream FEX and Madeira notices.
+
+--- a/FEX/FEXCore/Source/Interface/Context/Context.h
++++ b/FEX/FEXCore/Source/Interface/Context/Context.h
+@@ -437,6 +437,8 @@
+
+   void RemoveCustomIREntrypoint(FEXCore::Core::InternalThreadState* Thread, uintptr_t Entrypoint);
+
++  uint8_t EligibleTrials(FEXCore::Core::InternalThreadState* Thread, bool RecheckPages);
++
+   struct GenerateIRResult {
+     std::optional<IR::IRListView> IRView;
+     uint64_t TotalInstructions;
+--- a/FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -42,6 +42,7 @@
+
+ #include "Interface/Context/Context.h"
+ #include "Interface/Core/LookupCache.h"
++#include "Interface/Core/OpcodeDispatcher.h"
+ #include "Interface/Core/Dispatcher/Dispatcher.h"
+ #include "Interface/Core/Interpreter/InterpreterOps.h"
+ #include "Interface/Core/JIT/DebugData.h"
+@@ -1142,6 +1143,44 @@
+   PendingTargetLabel = nullptr;
+   PendingCallReturnTargetLabel = nullptr;
+
++  // Reached again on a normal emission restart. Eligibility can only shrink.
++  auto* Builder = ThreadState->OpDispatcher.get();
++  const uint8_t Trials = Builder && Builder->TrialMask() && !SingleInst && !CheckTF && IR->PostRA() &&
++                         Builder->ViewIR().GetHeaderNode() == IR->GetHeaderNode() ?
++                           Builder->TrialMask() & CTX->EligibleTrials(ThreadState, true) : 0;
++
++  // S7 proved this comparison before allocation. Consume only the same
++  // adjacent pair and only when the mask temporary dies at the select.
++  const auto TryScalarMask = [this](IR::NodeIterator& It, const IR::NodeIterator End) {
++    const auto [Temp, Shift] = *It;
++    auto Next = It;
++    if (Temp->TrialTag != 2 || ++Next == End || Shift->Size != IR::OpSize::i128Bit ||
++        Shift->ElementSize != IR::OpSize::i32Bit || Shift->C<IR::IROp_VSShrI>()->BitShift != 31 ||
++        !Shift->Args[0].IsImmediate()) {
++      return false;
++    }
++    const auto [Dest, Select] = *Next;
++    if (Select->Op != IR::OP_VBSL || Select->Size != IR::OpSize::i128Bit || !Dest->TrialTag ||
++        !Select->Args[0].IsImmediate() || !Select->Args[1].IsImmediate() || !Select->Args[2].IsImmediate() ||
++        IR::PhysicalRegister(Select->Args[0]).Raw != Temp->Reg ||
++        IR::PhysicalRegister(Select->Args[1]).Raw == Temp->Reg || IR::PhysicalRegister(Select->Args[2]).Raw == Temp->Reg) {
++      return false;
++    }
++    const auto Dst = GetVReg(Dest);
++    const auto Mask = GetVReg(Shift->Args[0]);
++    const auto Yes = GetVReg(Select->Args[1]);
++    const auto No = GetVReg(Select->Args[2]);
++    if (Dst == No) {
++      bit(Dst.Q(), Yes.Q(), Mask.Q());
++    } else if (Dst == Yes) {
++      bif(Dst.Q(), No.Q(), Mask.Q());
++    } else {
++      return false;
++    }
++    It = Next;
++    return true;
++  };
++
+   // GLaDiOS: after RA, a shift and mask can share one bitfield instruction
+   // when AND overwrites the shift destination. Neither operation writes flags.
+   const auto TryBitfield = [this](IR::NodeIterator& It, const IR::NodeIterator End) {
+@@ -1254,6 +1293,9 @@
+       const auto Code = IR->GetCode(BlockNode);
+       for (auto It = Code.begin(), End = Code.end(); It != End; ++It) {
+         auto [CodeNode, IROp] = *It;
++        if ((Trials & IR::IREmitter::ScalarMask) && IROp->Op == IR::OP_VSSHRI && TryScalarMask(It, End)) {
++          continue;
++        }
+         if ((IROp->Op == IR::OP_LSHL || IROp->Op == IR::OP_LSHR || IROp->Op == IR::OP_ASHR) &&
+             CTX->HostFeatures.FoldBitfields && TryBitfield(It, End)) {
+           continue;
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+@@ -4720,5 +4720,8 @@
+   // To emulate this on AArch64
+   // Arithmetic shift right by the element size, then use BSL to select the registers
+   Mask = _VSShrI(Size, ElementSize, Mask, IR::OpSizeAsBits(ElementSize) - 1);
++  if ((TrialMask() & ScalarMask) && Size == OpSize::i128Bit && ElementSize == OpSize::i32Bit) {
++    Mask->TrialTag = 1; // Only legacy BLENDVPS, with its implicit XMM0.
++  }
+
+   auto Result = _VBSL(Size, Mask, Src, Dest);
+--- a/FEX/FEXCore/Source/Interface/IR/IR.h
++++ b/FEX/FEXCore/Source/Interface/IR/IR.h
+@@ -239,7 +239,9 @@
+   // One of the existing padding bytes records local facts before RA.
+   // OrderedNode stays 20 bytes. This field never carries guest state.
+   uint8_t ScalarZeros;
+-  uint8_t Pad[2];
++  // Value-initialized in IREmitter. Metadata only, never an IR rewrite.
++  uint8_t TrialTag;
++  uint8_t Pad[1];
+
+   using value_type = OrderedNodeWrapper;
+
+@@ -667,5 +669,6 @@
+   }
+ };
+
++static_assert(sizeof(OrderedNode) == 20);
+ class IRListView;
+ class IREmitter;
+--- a/FEX/FEXCore/Source/Interface/IR/IREmitter.h
++++ b/FEX/FEXCore/Source/Interface/IR/IREmitter.h
+@@ -27,6 +27,11 @@
+
+   bool NeedsScalarProof() const { return AnalyzeScalarMerges; }
+
++  // Ephemeral. Never written to a code cache or the architectural frame.
++  enum Trial : uint8_t { ScalarMask = 1 };
++  uint8_t TrialMask() const { return LocalTrials; }
++  void SetTrialMask(uint8_t Mask) { LocalTrials = Mask; }
++
+   // pool-alloc-null-v1 madeira-bcd: false when the pool could not supply the buffer (nothing is written then)
+   bool ReownOrClaimBuffer() {
+     if (!DualListData.ReownOrClaimBuffer()) {
+@@ -39,6 +44,7 @@
+   }
+
+   void DelayedDisownBuffer() {
++    LocalTrials = 0;
+     DualListData.DelayedDisownBuffer();
+   }
+
+@@ -608,6 +614,7 @@
+   uint64_t Entry {};
+   bool SupportsTSOImm9 {};
+   bool AnalyzeScalarMerges {};
++  uint8_t LocalTrials {};
+
+ private:
+   void ResetWorkingList();
+--- a/FEX/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEX/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -341,7 +341,7 @@
+ // GLaDiOS: an XMM value carries two independent facts: zero above bit 31
+ // and zero above bit 63. Meet incoming control-flow edges by intersection.
+ // Unknown inputs, external entries and unvisited backedges provide no facts.
+-[[clang::noinline]] static void FoldKnownScalarMerges(IRListView& IR, ControlFlowGraph& CFG) {
++[[clang::noinline]] static void FoldKnownScalarMerges(IRListView& IR, ControlFlowGraph& CFG, bool ProveMasks) {
+   const auto ZeroAbove = [](OpSize Size) -> uint8_t {
+     return Size == OpSize::i32Bit ? 3 : Size == OpSize::i64Bit ? 2 : 0;
+   };
+@@ -361,6 +361,10 @@
+     // Two bits per architectural XMM register. The temporary state of
+     // every SSA value remains separate, including copies before a write.
+     uint32_t Regs {};
++    // Only the original zero facts may cross a basic block boundary.
++    Ref Compare {};
++    Ref Loaded {};
++    bool UniformXMM0 {};
+     if (!B->EntryPoint && !Info->Predecessors.empty()) {
+       Regs = ~0u;
+       for (auto Pred : Info->Predecessors) {
+@@ -385,6 +389,9 @@
+         const auto* Load = Op->C<IROp_LoadRegister>();
+         if (Load->Class == RegClass::FPR && Load->Reg < 16) {
+           Result = (Regs >> (2 * Load->Reg)) & 3;
++          if (ProveMasks && Load->Reg == 0) {
++            Loaded = UniformXMM0 && Result == 3 && Op->Size == OpSize::i128Bit ? Node : nullptr;
++          }
+         }
+         break;
+       }
+@@ -393,6 +400,10 @@
+         if (Dest.AsRegClass() == RegClass::FPRFixed && Dest.Reg < 16) {
+           const unsigned Shift = 2 * Dest.Reg;
+           Regs = (Regs & ~(3u << Shift)) | (uint32_t {Input(0)} << Shift);
++          if (ProveMasks && Dest.Reg == 0) {
++            UniformXMM0 = Compare && Op->Size == OpSize::i128Bit && Op->Args[0] == IR.WrapNode(Compare);
++            Compare = Loaded = nullptr;
++          }
+         }
+         break;
+       }
+@@ -400,7 +411,11 @@
+       case OP_THUNK:
+       case OP_BREAK:
+       case OP_CALLBACKRETURN:
+-      case OP_EXITFUNCTION: Regs = 0; break;
++      case OP_EXITFUNCTION:
++        Regs = 0;
++        Compare = Loaded = nullptr;
++        UniformXMM0 = false;
++        break;
+       case OP_LOADNAMEDVECTORCONSTANT:
+         if (Op->C<IROp_LoadNamedVectorConstant>()->Constant == NAMED_VECTOR_ZERO) {
+           Result = 3;
+@@ -423,7 +438,20 @@
+       case OP_VOR: Result = Input(0) & Input(1); break;
+       // BSL(mask, true, false) takes zero from both sources, or a
+       // zero mask selects a false source whose corresponding bits are zero.
+-      case OP_VBSL: Result = (Input(0) | Input(1)) & Input(2); break;
++      case OP_VBSL: {
++        const auto Bits = Input(0);
++        Result = (Bits | Input(1)) & Input(2);
++        if (Loaded && Bits == 3 && Op->Size == OpSize::i128Bit && Node->Header.Previous == Op->Args[0]) {
++          auto Temp = IR.GetNode(Op->Args[0]);
++          auto* Shift = IR.GetOp<IROp_Header>(Temp);
++          if (Temp->TrialTag == 1 && Temp->GetUses() == 1 && Shift->Op == OP_VSSHRI &&
++              Shift->ElementSize == OpSize::i32Bit && Shift->Size == OpSize::i128Bit &&
++              Shift->C<IROp_VSShrI>()->BitShift == 31 && Shift->Args[0] == IR.WrapNode(Loaded)) {
++            Temp->TrialTag = 2; // Retain both original operations until actual emission.
++          }
++        }
++        break;
++      }
+       case OP_VSSHRI:
+       case OP_VUSHRI: Result = ZeroAbove(Op->ElementSize) & Input(0); break;
+       case OP_VINSELEMENT:
+@@ -462,6 +490,11 @@
+             // Request the same scalar operation with a direct destination.
+             // Keep its inputs, flag clobbers and guest PC exactly as before.
+             Op->Size = Lane;
++            // The existing S7 path has just proved zero high lanes and
++            // restricted this direct scalar compare to EQ, LT or LE.
++            if (ProveMasks && Op->Op == OP_VFCMPSCALARINSERT && Lane == OpSize::i32Bit) {
++              Compare = Node;
++            }
+           }
+         }
+         break;
+@@ -1309,7 +1342,7 @@
+   }
+
+   if (IREmit->NeedsScalarProof() && SameEdges && !CFG.BadIDs) {
+-    FoldKnownScalarMerges(CurrentIR, CFG);
++    FoldKnownScalarMerges(CurrentIR, CFG, (IREmit->TrialMask() & IREmitter::ScalarMask) != 0);
+   }
+   if (CurrentIR.GetHeader()->ReadsParity) {
+     OptimizeParity(IREmit, CurrentIR, CFG);
+--- a/FEX/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
++++ b/FEX/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+@@ -759,5 +759,10 @@
+         if (!Reg.IsInvalid()) {
+           if (Kill) {
+             LOGMAN_THROW_A_FMT(IsInRegisterFile(Node), "sources in file");
++            // Capture the allocator's final-use decision before the SSA edge
++            // is replaced by a physical register. No live ranges are changed.
++            if (s == 0 && IROp->Op == OP_VBSL && Node->TrialTag == 2 && IR->GetOp<IROp_Header>(Node)->Op == OP_VSSHRI) {
++              CodeNode->TrialTag = 1;
++            }
+             FreeReg(Reg);
+           }

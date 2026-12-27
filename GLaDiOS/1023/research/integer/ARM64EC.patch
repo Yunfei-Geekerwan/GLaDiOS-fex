@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS changes with the Madeira Converter Exception. See legal/LICENSE-EXCEPTION.md.
+# Preserve upstream FEX and Madeira notices.
+
+--- a/FEX/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -462,6 +462,95 @@
+
+   auto TrueTargetLabel = JumpTarget(Op->TrueBlock);
+
++  // A forward branch around a single register-only MOV r32 can select
++  // directly. Keep the original block for other incoming edges. No
++  // memory, flag writes, guest-PC markers or suspend checks may be bypassed.
++  const auto TrySelect = [&]() {
++    // Both edges go forward and the join immediately follows the
++    // optional move. In particular, do not remove a loop's back edge.
++    const auto Middle = IR->GetNode(Op->FalseBlock);
++    if (!IR->PostRA() || TrueTargetLabel->Backward.Location || JumpTarget(Op->FalseBlock)->Backward.Location ||
++        Middle->Header.Next != Op->TrueBlock || IR->GetOp<IR::IROp_CodeBlock>(Middle)->EntryPoint) {
++      return false;
++    }
++
++    const auto Code = IR->GetCode(Middle);
++    auto It = Code.begin(), End = Code.end();
++    if (It == End || (*It).Header->Op != IR::OP_BEGINBLOCK || ++It == End) {
++      return false;
++    }
++    const auto [Dst, Body] = *It;
++    if (Body->Op != IR::OP_BFE || Body->Size != IR::OpSize::i64Bit) {
++      return false;
++    }
++
++    const auto* Move = Body->C<IR::IROp_Bfe>();
++    const auto IsGuestGPR = [](IR::PhysicalRegister R) {
++      return R.AsRegClass() == IR::RegClass::GPRFixed && R.Reg < 16;
++    };
++    if (Move->lsb || Move->Width != 32 || !Move->Src.IsImmediate() ||
++        !IsGuestGPR(IR::PhysicalRegister(Dst)) || !IsGuestGPR(IR::PhysicalRegister(Move->Src))) {
++      return false;
++    }
++    if (++It == End || (*It).Header->Op != IR::OP_JUMP ||
++        (*It).Header->C<IR::IROp_Jump>()->TargetBlock != Op->TrueBlock ||
++        ++It == End || (*It).Header->Op != IR::OP_ENDBLOCK || ++It != End) {
++      return false;
++    }
++
++    // Leave isolated copies alone. Predictable branches can be faster
++    // than creating a loop-carried dependency through the destination.
++    auto Prev = Node->Header.Previous;
++    if (IR->GetOp<IR::IROp_Header>(Prev)->Op == IR::OP_GUESTOPCODE) {
++      Prev = IR->GetNode(Prev)->Header.Previous;
++    }
++    const auto* Before = IR->GetOp<IR::IROp_Header>(Prev);
++    if (Before->Op == IR::OP_SUBNZCV && Before->Size == IR::OpSize::i32Bit) {
++      // A W write followed only by CMP proves that even the skipped
++      // path has a zero upper half. No other instruction may intervene.
++      const auto Def = IR->GetNode(Prev)->Header.Previous;
++      const auto* Value = IR->GetOp<IR::IROp_Header>(Def);
++      if (Value->Op != IR::OP_BFE || Value->Size != IR::OpSize::i64Bit || Value->C<IR::IROp_Bfe>()->Width != 32 ||
++          Value->C<IR::IROp_Bfe>()->lsb || IR->GetNode(Def)->Reg != Dst->Reg) {
++        return false;
++      }
++    } else {
++      // SETcc can have a byte insert after its select. It says nothing
++      // about the MOV destination, so this path must retain all 64 bits.
++      const auto* Select = Before->Op == IR::OP_BFI ? IR->GetOp<IR::IROp_Header>(IR->GetNode(Prev)->Header.Previous) : Before;
++      if (Select->Op != IR::OP_NZCVSELECT) {
++        return false;
++      }
++      const auto* Cond = Select->C<IR::IROp_NZCVSelect>();
++      uint64_t T, F;
++      if (!IsInlineConstant(Cond->TrueVal, &T) || T != 1 || !IsInlineConstant(Cond->FalseVal, &F) || F != 0) {
++        return false;
++      }
++    }
++
++    const auto& State = ThreadState->CurrentFrame->State;
++    if (State.Dr7 || State.flags[X86State::RFLAG_TF_RAW_LOC] || CTX->CodeMapWriter ||
++        CTX->DiskCache.IsReadingDiskCache() || CTX->RequiresRelocatableConstants()) {
++      return false;
++    }
++
++    // A skipped MOV must keep the full old destination, including
++    // nonzero high bits, whereas an executed MOV r32 clears them.
++    const auto Out = GetReg(Dst);
++    if (Before->Op == IR::OP_SUBNZCV) {
++      csel(ARMEmitter::Size::i32Bit, Out, Out, GetReg(Move->Src), MapCC(Op->Cond));
++    } else {
++      mov(ARMEmitter::Size::i32Bit, TMP1, GetReg(Move->Src));
++      csel(ARMEmitter::Size::i64Bit, Out, Out, TMP1, MapCC(Op->Cond));
++    }
++    PendingTargetLabel = TrueTargetLabel;
++    return true;
++  };
++
++  if (Op->FromNZCV && CTX->HostFeatures.FoldBranchMoves && TrySelect()) {
++    return;
++  }
++
+   if (Op->FromNZCV) {
+     b_OrRestart(MapCC(Op->Cond), TrueTargetLabel);
+   } else {
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -93,6 +93,36 @@
+                                                                           OpSize::i32Bit;
+   } else {
+     DstSize = OpAddr == X86Tables::DecodeFlags::FLAG_OPERAND_SIZE_LAST ? OpSize::i16Bit : OpSize::i32Bit;
++  }
++
++  // GLaDiOS: for LEA r32 in 64-bit address mode the result is modulo
++  // 2^32. Perform the shifts and additions at that width so AArch64
++  // zero-extends the result without an extra move through a temporary.
++  const auto& Addr = Op->Src[0];
++  const auto FoldSIB = [&]() {
++    const auto& SIB = Addr.Data.SIB;
++    const auto Dst = Op->Dest.Data.GPR.GPR;
++    // Keep a scaled register or an in-place base update compact. For
++    // three distinct registers, limit folding to a chain of scaled adds.
++    if (SIB.Base == SIB.Index || SIB.Base == Dst) {
++      return true;
++    }
++    if (SIB.Index == Dst) {
++      return false;
++    }
++    const auto Scaled = [&](unsigned Reg) {
++      const Ref Def = Reg < 16 ? RegCache.LastDef[GPR0Index + Reg] : nullptr;
++      return Def && GetOpHeader(WrapNode(Def))->Op == OP_ADDSHIFT;
++    };
++    return Scaled(SIB.Base) || Scaled(SIB.Index);
++  };
++  if (CTX->HostFeatures.FoldLEA && Is64BitMode && DstSize == OpSize::i32Bit &&
++      !(Op->Flags & (X86Tables::DecodeFlags::FLAG_ADDRESS_SIZE | X86Tables::DecodeFlags::FLAG_SEGMENTS)) &&
++      ((Addr.IsSIB() && !Addr.Data.SIB.PatchableDisp && FoldSIB()) ||
++       (Addr.IsGPRIndirect() && !Addr.Data.GPRIndirect.PatchableDisp))) {
++    const auto A = DecodeAddress(Op, Addr, MemoryAccessType::DEFAULT, true);
++    StoreResultGPR_WithOpSize(Op, Op->Dest, LoadEffectiveAddress(this, A, DstSize, false), DstSize);
++    return;
+   }
+
+   auto Src = LoadSourceGPR_WithOpSize(Op, Op->Src[0], SrcSize, Op->Flags, {.LoadData = false, .AllowUpperGarbage = SrcSize > DstSize});
+@@ -603,6 +633,19 @@
+   if (auto Cond = DecodeNZCVCondition(Op->OP & 0xf); Cond) {
+     // Use raw select since DecodeNZCVCondition handles the carry invert
+     SrcCond = _NZCVSelect01(*Cond);
++    // SETcc writes only a low byte here. A known zero in this block
++    // means the full register already has the required upper bits.
++    if (CTX->HostFeatures.FoldSetCC && Is64BitMode && Op->Dest.IsGPR() && !Op->Dest.Data.GPR.HighBits) {
++      const unsigned Reg = Op->Dest.Data.GPR.GPR;
++      const Ref Def = Reg < 16 ? RegCache.LastDef[GPR0Index + Reg] : nullptr;
++      uint64_t Value {};
++      if (Def && IsValueConstant(WrapNode(Def), &Value) && Value == 0 &&
++          !Thread->CurrentFrame->State.Dr7 && !Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] &&
++          !CTX->CodeMapWriter && !CTX->DiskCache.IsReadingDiskCache() && !CTX->RequiresRelocatableConstants()) {
++        StoreGPRRegister(Reg, SrcCond);
++        return;
++      }
++    }
+   } else {
+     SrcCond = LoadPFRaw(true, ParityJumpIsJP(Op->OP & 0xf));
+   }
+--- a/FEX/FEXCore/include/FEXCore/Core/HostFeatures.h
++++ b/FEX/FEXCore/include/FEXCore/Core/HostFeatures.h
+@@ -127,7 +127,9 @@
+   uint32_t FoldBitfields     : 1 {}; // [40]
+   uint32_t FoldSIMD          : 1 {}; // [41]
+   uint32_t FoldLEA           : 1 {}; // [42]
+-  uint32_t pad               : 21 {}; // [63:43]
++  uint32_t FoldBranchMoves   : 1 {}; // [43]
++  uint32_t FoldSetCC         : 1 {}; // [44]
++  uint32_t pad               : 19 {}; // [63:45]
+
+   // This affects codegen, but it isn't machine state
+   ProcessFeaturesHash ProcessFeatures {};
+--- a/FEX/Source/Windows/ARM64EC/Module.cpp
++++ b/FEX/Source/Windows/ARM64EC/Module.cpp
+@@ -1435,6 +1435,33 @@
+   {
+     auto HostFeatures =
+       FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Arm64ec, FEX::Windows::UnixLib::GetPID());
++#ifdef FEX_IOS_HOST
++    // Limit these folds to the tested NEON, in-memory ARM64EC path.
++    const bool Folds = BcdCommon && !FEXCore::Config::Get_ENABLECODECACHEVALIDATION() &&
++                       !HostFeatures.ProcessFeatures.SupportsSVE128 && !HostFeatures.ProcessFeatures.SupportsSVE256;
++    const auto Enabled = [Folds](const char* Key) {
++      const char* Value = getenv(Key);
++      return Folds && Value && !strcmp(Value, "1");
++    };
++    HostFeatures.FoldScalarInserts = !HostFeatures.SupportsAFP && Enabled("GLADIOS_FEX_SCALAR");
++    HostFeatures.FoldBitfields = Enabled("GLADIOS_FEX_BITFIELDS");
++    HostFeatures.FoldSIMD = Enabled("GLADIOS_FEX_SIMD");
++    HostFeatures.FoldLEA = Enabled("GLADIOS_FEX_LEA");
++    const bool Predication = !FEXCore::Config::Get_GDBSERVER() && !FEXCore::Config::Get_GDBSYMBOLS() &&
++                             !FEXCore::Config::Get_SINGLESTEP() && FEXCore::Config::Get_SMCCHECKS() != FEXCore::Config::CONFIG_SMC_FULL;
++    HostFeatures.FoldBranchMoves = Predication && Enabled("GLADIOS_FEX_BRANCH_MOVES");
++    HostFeatures.FoldSetCC = Predication && Enabled("GLADIOS_FEX_SETCC");
++    HostFeatures.FoldNarrowCompare = Predication && Enabled("GLADIOS_FEX_NARROW_COMPARE");
++    HostFeatures.FoldNarrowShift = Predication && Enabled("GLADIOS_FEX_MOVZX_SHR");
++    HostFeatures.FoldShiftALU = Predication && Enabled("GLADIOS_FEX_SHIFT_ALU");
++    HostFeatures.FoldProductALU = Predication && Enabled("GLADIOS_FEX_PRODUCT_ALU");
++    LogMan::Msg::IFmt("GLaDiOS: narrow cmp={} movzx shr={} shift ALU={} product ALU={}",
++                      HostFeatures.FoldNarrowCompare != 0, HostFeatures.FoldNarrowShift != 0,
++                      HostFeatures.FoldShiftALU != 0, HostFeatures.FoldProductALU != 0);
++    LogMan::Msg::IFmt("GLaDiOS: branch moves={} setcc={}", HostFeatures.FoldBranchMoves != 0, HostFeatures.FoldSetCC != 0);
++    LogMan::Msg::IFmt("GLaDiOS: scalar fold={} bitfields={} simd={} lea={}", HostFeatures.FoldScalarInserts != 0,
++                      HostFeatures.FoldBitfields != 0, HostFeatures.FoldSIMD != 0, HostFeatures.FoldLEA != 0);
++#endif
+     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+ #ifdef FEX_IOS_HOST
+     /* ExitFunctionECJit (Module.S) leaves out ExitFunctionEC's FPCR test, so it is used only without AFP,

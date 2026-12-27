@@ -1,0 +1,278 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS changes with the Madeira Converter Exception. See legal/LICENSE-EXCEPTION.md.
+# Preserve upstream FEX and Madeira notices.
+
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -4155,6 +4155,7 @@
+ void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks,
+                                       uint32_t NumInstructions, bool _Is64BitMode, bool MonoBackpatcherBlock) {
+   Entry = RIP;
++  AnalyzeScalarMerges = false;
+ #if defined(FEX_IOS_HOST) && defined(_WIN32)
+   {
+     uint64_t Low = 0, Sz = 0, Real = 0;
+@@ -4701,6 +4702,12 @@
+ }
+
+ void OpDispatchBuilder::StoreXMMRegister(uint32_t XMM, const Ref Src) {
++  if (CTX->HostFeatures.FoldScalarInserts && !AnalyzeScalarMerges && !CTX->HostFeatures.SupportsAFP) {
++    // Fast hint for skipping integer or packed-only code. Eligibility of
++    // each opcode is checked separately before any rewrite.
++    const auto Op = GetOpHeader(WrapNode(Src))->Op;
++    AnalyzeScalarMerges = Op >= OP_VFADDSCALARINSERT && Op <= OP_VFCMPSCALARINSERT;
++  }
+   StoreRegister(XMM, true, Src);
+ }
+
+--- a/FEX/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp
+@@ -5,6 +5,7 @@
+ $end_info$
+ */
+
++#include "Interface/Context/Context.h"
+ #include "Interface/Core/Dispatcher/Dispatcher.h"
+ #include "Interface/Core/JIT/JITClass.h"
+
+@@ -295,6 +296,12 @@
+ // and ZeroUpperBits is true, in which case the upper bits are zero.
+ void Arm64JITCore::VFScalarOperation(IR::OpSize OpSize, IR::OpSize ElementSize, bool ZeroUpperBits, ScalarBinaryOpCaller ScalarEmit,
+                                      ARMEmitter::VRegister Dst, ARMEmitter::VRegister Vector1, ARMEmitter::VRegister Vector2) {
++  // A scalar-sized result carries a proof that all preserved bits
++  // are zero. Keep the original emitter and its operand order.
++  if (OpSize == ElementSize && !HostSupportsAFP && CTX->HostFeatures.FoldScalarInserts) {
++    ScalarEmit(Dst, Vector1, Vector2);
++    return;
++  }
+   const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
+   LOGMAN_THROW_A_FMT(!Is256Bit || HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
+   LOGMAN_THROW_A_FMT(Is256Bit || !ZeroUpperBits, "128-bit operation doesn't support ZeroUpperBits in {}", __func__);
+@@ -369,6 +376,12 @@
+ void Arm64JITCore::VFScalarUnaryOperation(IR::OpSize OpSize, IR::OpSize ElementSize, bool ZeroUpperBits, ScalarUnaryOpCaller ScalarEmit,
+                                           ARMEmitter::VRegister Dst, ARMEmitter::VRegister Vector1,
+                                           std::variant<ARMEmitter::VRegister, ARMEmitter::Register> Vector2) {
++  // A scalar-sized result carries a proof that all preserved bits
++  // are zero. Keep the original emitter and its operand order.
++  if (OpSize == ElementSize && !HostSupportsAFP && CTX->HostFeatures.FoldScalarInserts) {
++    ScalarEmit(Dst, Vector2);
++    return;
++  }
+   const auto Is256Bit = OpSize == IR::OpSize::i256Bit;
+   LOGMAN_THROW_A_FMT(!Is256Bit || HostSupportsSVE256, "Need SVE256 support in order to use {} with 256-bit operation", __func__);
+   LOGMAN_THROW_A_FMT(Is256Bit || !ZeroUpperBits, "128-bit operation doesn't support ZeroUpperBits in {}", __func__);
+--- a/FEX/FEXCore/Source/Interface/IR/IR.h
++++ b/FEX/FEXCore/Source/Interface/IR/IR.h
+@@ -236,7 +236,10 @@
+   //
+   // This is the raw value of a PhysicalRegister data structure.
+   uint8_t Reg;
+-  uint8_t Pad[3];
++  // One of the existing padding bytes records local facts before RA.
++  // OrderedNode stays 20 bytes. This field never carries guest state.
++  uint8_t ScalarZeros;
++  uint8_t Pad[2];
+
+   using value_type = OrderedNodeWrapper;
+
+--- a/FEX/FEXCore/Source/Interface/IR/IREmitter.h
++++ b/FEX/FEXCore/Source/Interface/IR/IREmitter.h
+@@ -24,6 +24,8 @@
+     , SupportsTSOImm9(SupportsTSOImm9) {}
+
+   virtual ~IREmitter() = default;
++
++  bool NeedsScalarProof() const { return AnalyzeScalarMerges; }
+
+   // pool-alloc-null-v1 madeira-bcd: false when the pool could not supply the buffer (nothing is written then)
+   bool ReownOrClaimBuffer() {
+@@ -605,6 +607,7 @@
+   fextl::vector<Ref> CodeBlocks;
+   uint64_t Entry {};
+   bool SupportsTSOImm9 {};
++  bool AnalyzeScalarMerges {};
+
+ private:
+   void ResetWorkingList();
+--- a/FEX/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEX/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -7,6 +7,7 @@
+
+ #include "Interface/IR/IR.h"
+ #include "Interface/IR/IREmitter.h"
++#include "Interface/IR/RegisterAllocationData.h"
+ #include "Interface/IR/IRTopologyCheck.h"
+ #include "Interface/IR/Passes.h"
+ #include "Interface/IR/PassManager.h"
+@@ -132,6 +133,7 @@
+   Ref Node {};
+   uint8_t Flags;
+   bool InWorklist;
++  uint32_t ScalarExits {};
+ };
+
+ // A small compile-local FIFO saves a full deque page for short graphs.
+@@ -335,6 +337,142 @@
+     return h;
+   }
+ };
++
++// GLaDiOS: an XMM value carries two independent facts: zero above bit 31
++// and zero above bit 63. Meet incoming control-flow edges by intersection.
++// Unknown inputs, external entries and unvisited backedges provide no facts.
++[[clang::noinline]] static void FoldKnownScalarMerges(IRListView& IR, ControlFlowGraph& CFG) {
++  const auto ZeroAbove = [](OpSize Size) -> uint8_t {
++    return Size == OpSize::i32Bit ? 3 : Size == OpSize::i64Bit ? 2 : 0;
++  };
++
++  // Node storage is already value-initialized. Each node below also
++  // receives an explicit result, including the zero (unknown) case.
++  const auto End = IR.GetListSize();
++  if (End < sizeof(OrderedNode)) {
++    return;
++  }
++  for (auto [Block, Header] : IR.GetBlocks()) {
++    const auto* B = Header->C<IROp_CodeBlock>();
++    if (!CFG.IDValid(B->ID) || CFG.Get(B->ID)->Node != Block) {
++      return;
++    }
++    auto* Info = CFG.Get(B->ID);
++    // Two bits per architectural XMM register. The temporary state of
++    // every SSA value remains separate, including copies before a write.
++    uint32_t Regs {};
++    if (!B->EntryPoint && !Info->Predecessors.empty()) {
++      Regs = ~0u;
++      for (auto Pred : Info->Predecessors) {
++        if (!CFG.IDValid(Pred)) {
++          return;
++        }
++        Regs &= CFG.Get(Pred)->ScalarExits;
++      }
++    }
++    for (auto [Node, Op] : IR.GetCode(Block)) {
++      const auto Input = [&](unsigned n) -> uint8_t {
++        const auto Arg = Op->Args[n];
++        if (!Arg.IsPointer() || Arg.IsInvalid() || Arg.NodeOffset > End - sizeof(OrderedNode) ||
++            Arg.NodeOffset % sizeof(OrderedNode)) {
++          return 0;
++        }
++        return IR.GetNode(Arg)->ScalarZeros;
++      };
++      uint8_t Result {};
++      switch (Op->Op) {
++      case OP_LOADREGISTER: {
++        const auto* Load = Op->C<IROp_LoadRegister>();
++        if (Load->Class == RegClass::FPR && Load->Reg < 16) {
++          Result = (Regs >> (2 * Load->Reg)) & 3;
++        }
++        break;
++      }
++      case OP_STOREREGISTER: {
++        const auto Dest = PhysicalRegister(Node);
++        if (Dest.AsRegClass() == RegClass::FPRFixed && Dest.Reg < 16) {
++          const unsigned Shift = 2 * Dest.Reg;
++          Regs = (Regs & ~(3u << Shift)) | (uint32_t {Input(0)} << Shift);
++        }
++        break;
++      }
++      case OP_SYSCALL:
++      case OP_THUNK:
++      case OP_BREAK:
++      case OP_CALLBACKRETURN:
++      case OP_EXITFUNCTION: Regs = 0; break;
++      case OP_LOADNAMEDVECTORCONSTANT:
++        if (Op->C<IROp_LoadNamedVectorConstant>()->Constant == NAMED_VECTOR_ZERO) {
++          Result = 3;
++        }
++        break;
++      case OP_LOADMEM:
++        if (Op->C<IROp_LoadMem>()->Class == RegClass::FPR) {
++          Result = ZeroAbove(Op->Size);
++        }
++        break;
++      case OP_LOADMEMTSO:
++        if (Op->C<IROp_LoadMemTSO>()->Class == RegClass::FPR) {
++          Result = ZeroAbove(Op->Size);
++        }
++        break;
++      case OP_VMOV: Result = ZeroAbove(Op->Size) | Input(0); break;
++      case OP_VAND: Result = Input(0) | Input(1); break;
++      case OP_VANDN: Result = Input(0); break;
++      case OP_VXOR:
++      case OP_VOR: Result = Input(0) & Input(1); break;
++      // BSL(mask, true, false) takes zero from both sources, or a
++      // zero mask selects a false source whose corresponding bits are zero.
++      case OP_VBSL: Result = (Input(0) | Input(1)) & Input(2); break;
++      case OP_VSSHRI:
++      case OP_VUSHRI: Result = ZeroAbove(Op->ElementSize) & Input(0); break;
++      case OP_VINSELEMENT:
++        if (Op->C<IROp_VInsElement>()->DestIdx == 0) {
++          Result = ZeroAbove(Op->ElementSize) & Input(0);
++        }
++        break;
++      case OP_VFCMPSCALARINSERT: {
++        // Inverted or unordered predicates can use temporary vectors with
++        // nonzero upper bits. Limit direct writes to one scalar comparison.
++        const auto Test = Op->C<IROp_VFCMPScalarInsert>()->Op;
++        if (Test != FloatCompareOp::EQ && Test != FloatCompareOp::LT && Test != FloatCompareOp::LE) {
++          break;
++        }
++        [[fallthrough]];
++      }
++      case OP_VFADDSCALARINSERT:
++      case OP_VFSUBSCALARINSERT:
++      case OP_VFMULSCALARINSERT:
++      case OP_VFDIVSCALARINSERT:
++      case OP_VFMINSCALARINSERT:
++      case OP_VFMAXSCALARINSERT:
++      case OP_VFSQRTSCALARINSERT:
++      case OP_VSTOFGPRINSERT:
++      case OP_VFTOFSCALARINSERT:
++      case OP_VFTOISCALARINSERT:
++      case OP_VSTOFVECTORINSERT: {
++        if (Op->Op == OP_VSTOFVECTORINSERT && Op->C<IROp_VSToFVectorInsert>()->HasTwoElements) {
++          break;
++        }
++        const auto Lane = Op->ElementSize;
++        const auto Upper = ZeroAbove(Lane);
++        if (Op->Size == OpSize::i128Bit && Upper) {
++          Result = Upper & Input(0);
++          if (Result == Upper) {
++            // Request the same scalar operation with a direct destination.
++            // Keep its inputs, flag clobbers and guest PC exactly as before.
++            Op->Size = Lane;
++          }
++        }
++        break;
++      }
++      default: break;
++      }
++      Node->ScalarZeros = Result;
++    }
++    Info->ScalarExits = Regs;
++  }
++}
+
+ class DeadFlagCalculationEliminination final : public FEXCore::IR::Pass {
+ public:
+@@ -1128,7 +1266,8 @@
+   // ml605: did the predecessor lists change under us? Built-valid + changed-here
+   // means DFE (or something running concurrently) corrupted them; built-invalid
+   // was already reported above. Either way the sentinel kept us alive.
+-  if (CFG.PredecessorDigest() != PredDigestAtBuild) {
++  const bool SameEdges = CFG.PredecessorDigest() == PredDigestAtBuild;
++  if (!SameEdges) {
+     LogMan::Msg::EFmt("[dfe-cfg] ml605 PREDECESSOR LISTS MUTATED during propagation "
+                       "(rip=0x{:x} blocks={}) -- the CFG was valid at build and something "
+                       "wrote to it while the pass ran",
+@@ -1169,6 +1308,9 @@
+     }
+   }
+
++  if (IREmit->NeedsScalarProof() && SameEdges && !CFG.BadIDs) {
++    FoldKnownScalarMerges(CurrentIR, CFG);
++  }
+   if (CurrentIR.GetHeader()->ReadsParity) {
+     OptimizeParity(IREmit, CurrentIR, CFG);
+   }

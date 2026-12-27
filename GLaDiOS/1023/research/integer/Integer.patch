@@ -1,0 +1,292 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS changes with the Madeira Converter Exception. See legal/LICENSE-EXCEPTION.md.
+# Preserve upstream FEX and Madeira notices.
+
+--- a/FEX/FEXCore/Source/Interface/Context/Context.h
++++ b/FEX/FEXCore/Source/Interface/Context/Context.h
+@@ -437,6 +437,8 @@
+
+   void RemoveCustomIREntrypoint(FEXCore::Core::InternalThreadState* Thread, uintptr_t Entrypoint);
+
++  uint8_t EligibleTrials(FEXCore::Core::InternalThreadState* Thread, bool RecheckPages);
++
+   struct GenerateIRResult {
+     std::optional<IR::IRListView> IRView;
+     uint64_t TotalInstructions;
+--- a/FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -42,6 +42,7 @@
+
+ #include "Interface/Context/Context.h"
+ #include "Interface/Core/LookupCache.h"
++#include "Interface/Core/OpcodeDispatcher.h"
+ #include "Interface/Core/Dispatcher/Dispatcher.h"
+ #include "Interface/Core/Interpreter/InterpreterOps.h"
+ #include "Interface/Core/JIT/DebugData.h"
+@@ -1142,6 +1143,122 @@
+   PendingTargetLabel = nullptr;
+   PendingCallReturnTargetLabel = nullptr;
+
++  // Reached again on a normal emission restart. Eligibility can only shrink.
++  auto* Builder = ThreadState->OpDispatcher.get();
++  const uint8_t Trials = Builder && Builder->TrialMask() && !SingleInst && !CheckTF && IR->PostRA() &&
++                         Builder->ViewIR().GetHeaderNode() == IR->GetHeaderNode() ?
++                           Builder->TrialMask() & CTX->EligibleTrials(ThreadState, true) : 0;
++
++  // A materialized constant is removable only when the next narrow compare
++  // is its last read. AF, PF, the arithmetic result and DEC's CF stay intact.
++  const auto TryImmediateCompare = [this](IR::NodeIterator& It, const IR::NodeIterator End) {
++    const auto [Temp, Producer] = *It;
++    const auto* Value = Producer->C<IR::IROp_Constant>();
++    auto Next = It;
++    if (Value->Pad != IR::ConstPad::NoPad || Value->MaxBytes || ++Next == End) {
++      return false;
++    }
++    const auto [Dest, Op] = *Next;
++    if (Op->Op != IR::OP_SUBNZCV || !Dest->TrialTag ||
++        (Op->Size != IR::OpSize::i8Bit && Op->Size != IR::OpSize::i16Bit) ||
++        !Op->Args[0].IsImmediate() || !Op->Args[1].IsImmediate() ||
++        IR::PhysicalRegister(Op->Args[1]).Raw != Temp->Reg || IR::PhysicalRegister(Op->Args[0]).Raw == Temp->Reg) {
++      return false;
++    }
++    const unsigned Shift = 32 - IR::OpSizeAsBits(Op->Size);
++    const uint32_t Scaled = static_cast<uint32_t>(Value->Constant) << Shift;
++    const bool Positive = ARMEmitter::IsImmAddSub(Scaled);
++    if (!Positive && (Scaled == 0x80000000U || !ARMEmitter::IsImmAddSub(0u - Scaled))) {
++      return false;
++    }
++    lsl(ARMEmitter::Size::i32Bit, TMP1, GetReg(Op->Args[0]), Shift);
++    if (Positive) {
++      cmp(ARMEmitter::Size::i32Bit, TMP1, Scaled);
++    } else {
++      cmn(ARMEmitter::Size::i32Bit, TMP1, 0u - Scaled);
++    }
++    It = Next;
++    return true;
++  };
++
++  // Keep the original shift and flag operations. Only replace extraction
++  // or insertion when both ends of the original narrow write are zero above it.
++  const auto TryZeroUpperMove = [this](IR::Ref Dest, const IR::IROp_Header* Op) {
++    const auto Bits = Dest->TrialTag;
++    if (Bits != 8 && Bits != 16) {
++      return false;
++    }
++    const auto Src = Op->Op == IR::OP_BFE ? Op->C<IR::IROp_Bfe>()->Src : Op->C<IR::IROp_Bfi>()->Src;
++    if (!Src.IsImmediate()) {
++      return false;
++    }
++    if (Op->Op == IR::OP_BFE) {
++      auto* Field = Op->C<IR::IROp_Bfe>();
++      if (Field->lsb || Field->Width != Bits || Op->Size != IR::OpSize::i32Bit) {
++        return false;
++      }
++    } else {
++      auto* Field = Op->C<IR::IROp_Bfi>();
++      if (Field->lsb || Field->Width != Bits || Op->Size != IR::OpSize::i64Bit) {
++        return false;
++      }
++    }
++    if (GetReg(Dest) != GetReg(Src)) {
++      mov(ARMEmitter::Size::i32Bit, GetReg(Dest), GetReg(Src));
++    }
++    return true;
++  };
++
++  // No subtraction or flag-setting consumers. Only inline constants may
++  // separate two physical operations, and the consumer overwrites the result.
++  const auto TryIntegerPair = [this](IR::NodeIterator& It, const IR::NodeIterator End, bool Product) {
++    const auto [Node, Producer] = *It;
++    const auto Bits = IR::OpSizeAsBits(Producer->Size);
++    uint64_t Shift {};
++    if ((Bits != 32 && Bits != 64) || !Producer->Args[0].IsImmediate() ||
++        (Product ? !Producer->Args[1].IsImmediate() :
++                   !IsInlineConstant(Producer->Args[1], &Shift) || !Shift || Shift >= Bits)) {
++      return false;
++    }
++    auto Next = It;
++    for (unsigned Step = 0; Step < 5 && ++Next != End; ++Step) {
++      const auto [Dest, Op] = *Next;
++      if (Op->Op == IR::OP_INLINECONSTANT) {
++        continue;
++      }
++      if ((Op->Op != IR::OP_ADD && (Product || (Op->Op != IR::OP_AND && Op->Op != IR::OP_OR && Op->Op != IR::OP_XOR))) ||
++          Op->Size != Producer->Size || Dest->Reg != Node->Reg ||
++          !Op->Args[0].IsImmediate() || !Op->Args[1].IsImmediate()) {
++        return false;
++      }
++      const bool Left = IR::PhysicalRegister(Op->Args[0]).Raw == Node->Reg;
++      const bool Right = IR::PhysicalRegister(Op->Args[1]).Raw == Node->Reg;
++      if (Left == Right) {
++        return false;
++      }
++      const auto Other = GetReg(Op->Args[Left ? 1 : 0]);
++      const auto In = GetReg(Producer->Args[0]);
++      const auto Out = GetReg(Dest);
++      const auto Size = ConvertSize48(Producer);
++      if (Product) {
++        madd(Size, Out, In, GetReg(Producer->Args[1]), Other);
++      } else {
++        const auto Kind = Producer->Op == IR::OP_LSHL ? ARMEmitter::ShiftType::LSL :
++                          Producer->Op == IR::OP_LSHR ? ARMEmitter::ShiftType::LSR : ARMEmitter::ShiftType::ASR;
++        switch (Op->Op) {
++        case IR::OP_ADD: add(Size, Out, Other, In, Kind, Shift); break;
++        case IR::OP_AND: and_(Size, Out, Other, In, Kind, Shift); break;
++        case IR::OP_OR:  orr(Size, Out, Other, In, Kind, Shift); break;
++        case IR::OP_XOR: eor(Size, Out, Other, In, Kind, Shift); break;
++        default: return false;
++        }
++      }
++      It = Next;
++      return true;
++    }
++    return false;
++  };
++
+   // GLaDiOS: after RA, a shift and mask can share one bitfield instruction
+   // when AND overwrites the shift destination. Neither operation writes flags.
+   const auto TryBitfield = [this](IR::NodeIterator& It, const IR::NodeIterator End) {
+@@ -1257,6 +1374,16 @@
+         if ((IROp->Op == IR::OP_LSHL || IROp->Op == IR::OP_LSHR || IROp->Op == IR::OP_ASHR) &&
+             CTX->HostFeatures.FoldBitfields && TryBitfield(It, End)) {
+           continue;
++        }
++        if (Trials) {
++          const auto Op = IROp->Op;
++          if ((Op == IR::OP_CONSTANT && (Trials & IR::IREmitter::NarrowCompare) && TryImmediateCompare(It, End)) ||
++              ((Op == IR::OP_BFE || Op == IR::OP_BFI) && (Trials & IR::IREmitter::NarrowShift) && TryZeroUpperMove(CodeNode, IROp)) ||
++              ((Op == IR::OP_LSHL || Op == IR::OP_LSHR || Op == IR::OP_ASHR) && (Trials & IR::IREmitter::ShiftALU) &&
++               TryIntegerPair(It, End, false)) ||
++              ((Op == IR::OP_MUL || Op == IR::OP_UMUL) && (Trials & IR::IREmitter::ProductALU) && TryIntegerPair(It, End, true))) {
++            continue;
++          }
+         }
+         // [iOS-Madeira] verbose per-op dispatch log suppressed
+         switch (IROp->Op) {
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -1489,16 +1489,49 @@
+   AcidTestFlags(X86State::RFLAG_AF_RAW_LOC);
+ }
+
++// Each decision only changes the current instruction. The previous load
++// already committed the full zero-extended register at the normal point.
++bool OpDispatchBuilder::CanUseNarrowGPR(unsigned Reg, unsigned Bits) {
++  if (Reg >= 16 || (Bits != 8 && Bits != 16) || !RegCache.Index) {
++    return false;
++  }
++  const unsigned Index = GPR0Index + Reg;
++  const auto Def = RegCache.LastDef[Index];
++  if (!Def || RegCache.LastDefIndex[Index] != RegCache.Index - 1) {
++    return false;
++  }
++  const auto* Load = GetOpHeader(WrapNode(Def));
++  if ((Load->Op != OP_LOADMEM || Load->C<IROp_LoadMem>()->Class != RegClass::GPR) &&
++      (Load->Op != OP_LOADMEMTSO || Load->C<IROp_LoadMemTSO>()->Class != RegClass::GPR)) {
++    return false;
++  }
++  return Load->Size == OpSize::i8Bit || (Bits == 16 && Load->Size == OpSize::i16Bit);
++}
++
+ void OpDispatchBuilder::SHRImmediateOp(OpcodeArgs, bool SHR1Bit) {
+   const auto Size = GetSrcBitSize(Op);
+   auto Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = Size >= 32});
+
+   uint64_t Shift = GetConstantShift(Op, SHR1Bit);
++  // A byte/word load committed the complete zero-extended destination.
++  // Do not change the memory op, the flag computation or register state.
++  const bool Narrow = (TrialMask() & NarrowShift) && Size < 32 && Shift && Shift < Size &&
++                      Op->Dest.IsGPR() && !Op->Dest.Data.GPR.HighBits && CanUseNarrowGPR(Op->Dest.Data.GPR.GPR, Size);
++  if (Narrow && GetOpHeader(WrapNode(Dest))->Op == OP_BFE) {
++    Dest->TrialTag = Size;
++  }
+   auto ALUOp = _Lshr(Size == 64 ? OpSize::i64Bit : OpSize::i32Bit, Dest, Constant(Shift));
+
+   CalculateFlags_ShiftRightImmediate(OpSizeFromSrc(Op), ALUOp, Dest, Shift);
+   CalculateDeferredFlags();
+   StoreResultGPR(Op, ALUOp);
++  if (Narrow) {
++    auto Merged = RegCache.LastDef[GPR0Index + Op->Dest.Data.GPR.GPR];
++    const auto* Header = Merged ? GetOpHeader(WrapNode(Merged)) : nullptr;
++    if (Header && Header->Op == OP_BFI && Header->C<IROp_Bfi>()->Src == WrapNode(ALUOp)) {
++      Merged->TrialTag = Size;
++    }
++  }
+
+   AcidTestFlags(X86State::RFLAG_AF_RAW_LOC);
+ }
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -124,6 +124,7 @@
+ };
+
+ class OpDispatchBuilder final : public IREmitter {
++  bool CanUseNarrowGPR(unsigned Reg, unsigned Bits);
+ public:
+   Ref GetNewJumpBlock(uint64_t RIP) {
+     auto it = JumpTargets.find(RIP);
+--- a/FEX/FEXCore/Source/Interface/IR/IR.h
++++ b/FEX/FEXCore/Source/Interface/IR/IR.h
+@@ -239,7 +239,9 @@
+   // One of the existing padding bytes records local facts before RA.
+   // OrderedNode stays 20 bytes. This field never carries guest state.
+   uint8_t ScalarZeros;
+-  uint8_t Pad[2];
++  // Value-initialized in IREmitter. Metadata only, never an IR rewrite.
++  uint8_t TrialTag;
++  uint8_t Pad[1];
+
+   using value_type = OrderedNodeWrapper;
+
+@@ -667,5 +669,6 @@
+   }
+ };
+
++static_assert(sizeof(OrderedNode) == 20);
+ class IRListView;
+ class IREmitter;
+--- a/FEX/FEXCore/Source/Interface/IR/IREmitter.h
++++ b/FEX/FEXCore/Source/Interface/IR/IREmitter.h
+@@ -27,6 +27,11 @@
+
+   bool NeedsScalarProof() const { return AnalyzeScalarMerges; }
+
++  // Ephemeral. Never written to a code cache or the architectural frame.
++  enum Trial : uint8_t { NarrowCompare = 1, NarrowShift = 2, ShiftALU = 4, ProductALU = 8 };
++  uint8_t TrialMask() const { return LocalTrials; }
++  void SetTrialMask(uint8_t Mask) { LocalTrials = Mask; }
++
+   // pool-alloc-null-v1 madeira-bcd: false when the pool could not supply the buffer (nothing is written then)
+   bool ReownOrClaimBuffer() {
+     if (!DualListData.ReownOrClaimBuffer()) {
+@@ -39,6 +44,7 @@
+   }
+
+   void DelayedDisownBuffer() {
++    LocalTrials = 0;
+     DualListData.DelayedDisownBuffer();
+   }
+
+@@ -608,6 +614,7 @@
+   uint64_t Entry {};
+   bool SupportsTSOImm9 {};
+   bool AnalyzeScalarMerges {};
++  uint8_t LocalTrials {};
+
+ private:
+   void ResetWorkingList();
+--- a/FEX/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
++++ b/FEX/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+@@ -759,5 +759,11 @@
+         if (!Reg.IsInvalid()) {
+           if (Kill) {
+             LOGMAN_THROW_A_FMT(IsInRegisterFile(Node), "sources in file");
++            // Capture the allocator's final-use decision before the SSA edge
++            // is replaced by a physical register. No live ranges are changed.
++            if (s == 1 && IROp->Op == OP_SUBNZCV && (IREmit->TrialMask() & IREmitter::NarrowCompare) &&
++                IR->GetOp<IROp_Header>(Node)->Op == OP_CONSTANT) {
++              CodeNode->TrialTag = 1;
++            }
+             FreeReg(Reg);
+           }

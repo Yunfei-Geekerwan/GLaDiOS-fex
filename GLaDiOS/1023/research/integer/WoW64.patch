@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS changes with the Madeira Converter Exception. See legal/LICENSE-EXCEPTION.md.
+# Preserve upstream FEX and Madeira notices.
+
+--- a/FEX/Source/Windows/WOW64/Module.cpp
++++ b/FEX/Source/Windows/WOW64/Module.cpp
+@@ -1241,6 +1241,7 @@
+   FEXCore::Config::Set(FEXCore::Config::CONFIG_INTERPRETER_INSTALLED, "0");
+   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "0");
+ #if defined(FEX_IOS_HOST) && defined(FEX_GUEST_WINDOW) && !defined(ARCHITECTURE_arm64ec)
++  bool AllowFolds {};
+   {
+     FEX_CONFIG_OPT(ByFile, DISKCACHE);
+     FEX_CONFIG_OPT(Persistent, ENABLECODECACHINGWIP);
+@@ -1249,6 +1250,7 @@
+     const auto *wowOff=getenv("BCD_DISABLE_WOW_LOOKUP");
+     unsigned active=7;
+     if (ByFile() || Persistent() || (localOff && *localOff=='1') || (wowOff && *wowOff=='1')) active=0;
++    AllowFolds = active && !FEXCore::Config::Get_ENABLECODECACHEVALIDATION();
+     FEXCore::BcdMemoRequested=(active & 1) && L1Only();
+     FEXCore::BcdSecond=(active & 2) && L1Only();
+     FEXCore::BcdFold=(active & 4)!=0;
+@@ -1409,5 +1411,27 @@
+
+   {
+     auto HostFeatures = FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Wow64, FEX::Windows::UnixLib::GetPID());
++#if defined(FEX_IOS_HOST) && defined(FEX_GUEST_WINDOW) && !defined(ARCHITECTURE_arm64ec)
++    // Keep the original paths for identity mappings, caches and opt-outs.
++    const bool Eligible = AllowFolds && GuestWindow::Base && !HostFeatures.SupportsAVX() && !HostFeatures.SupportsSVE();
++    const auto Enabled = [Eligible](const char* Name) {
++      const char* Value = getenv(Name);
++      return Eligible && Value && !strcmp(Value, "1");
++    };
++    HostFeatures.FoldBitfields = Enabled("GLADIOS_FEX_BITFIELDS");
++    HostFeatures.FoldSIMD = Enabled("GLADIOS_FEX_SIMD");
++    HostFeatures.FoldScalarInserts = !HostFeatures.SupportsAFP && Enabled("GLADIOS_FEX_SCALAR");
++    const bool Plain = !FEXCore::Config::Get_GDBSERVER() && !FEXCore::Config::Get_GDBSYMBOLS() &&
++                       !FEXCore::Config::Get_SINGLESTEP() && FEXCore::Config::Get_SMCCHECKS() != FEXCore::Config::CONFIG_SMC_FULL;
++    HostFeatures.FoldNarrowCompare = Plain && Enabled("GLADIOS_FEX_NARROW_COMPARE");
++    HostFeatures.FoldNarrowShift = Plain && Enabled("GLADIOS_FEX_MOVZX_SHR");
++    HostFeatures.FoldShiftALU = Plain && Enabled("GLADIOS_FEX_SHIFT_ALU");
++    HostFeatures.FoldProductALU = Plain && Enabled("GLADIOS_FEX_PRODUCT_ALU");
++    LogMan::Msg::IFmt("GLaDiOS: narrow cmp={} movzx shr={} shift ALU={} product ALU={}",
++                      HostFeatures.FoldNarrowCompare != 0, HostFeatures.FoldNarrowShift != 0,
++                      HostFeatures.FoldShiftALU != 0, HostFeatures.FoldProductALU != 0);
++    LogMan::Msg::IFmt("GLaDiOS: WoW64 bitfields={} simd={} scalar={}", HostFeatures.FoldBitfields != 0,
++                      HostFeatures.FoldSIMD != 0, HostFeatures.FoldScalarInserts != 0);
++#endif
+     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+   }
