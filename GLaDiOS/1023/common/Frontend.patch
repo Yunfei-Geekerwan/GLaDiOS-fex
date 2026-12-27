@@ -5,17 +5,63 @@
 
 --- a/FEX/FEXCore/Source/Interface/Core/Frontend.cpp
 +++ b/FEX/FEXCore/Source/Interface/Core/Frontend.cpp
-@@ -1326,7 +1326,8 @@
+@@ -14,6 +14,7 @@
+
+ #include <array>
+ #include <algorithm>
++#include <functional>
+ #include <cstring>
+ #include <FEXCore/Config/Config.h>
+ #include <FEXCore/Core/X86Enums.h>
+@@ -1326,14 +1327,19 @@
  }
 
  void Decoder::AddBranchTarget(uint64_t Target) {
 -  if (VisitedBlocks.contains(Target)) {
 +  // The entry starts directly and never needs a work-list node.
-+  if (Target == EntryPoint || VisitedBlocks.contains(Target)) {
++  if (Target == EntryPoint || Skipped.contains(Target)) {
      return;
    }
 
-@@ -1645,14 +1646,18 @@
+   auto BlockSuccIt = std::lower_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), Target,
+                                       [](const auto& a, uint64_t Address) { return a.Entry < Address; });
+
+-  LOGMAN_THROW_A_FMT(BlockSuccIt == BlockInfo.Blocks.end() || BlockSuccIt->Entry != Target, "unexpected");
++  // The sorted decoded list is the visited set for retained blocks.
++  // Remember only omitted or misaligned targets separately.
++  if (BlockSuccIt != BlockInfo.Blocks.end() && BlockSuccIt->Entry == Target) {
++    return;
++  }
+
+   if (BlockSuccIt != BlockInfo.Blocks.begin()) {
+     auto BlockIt = std::prev(BlockSuccIt);
+@@ -1369,17 +1375,18 @@
+         BlockIt->NumInstructions = SplitIdx;
+
+         BlockInfo.Blocks.insert(BlockSuccIt, SplitBlock);
+-      } // else misaligned, leave as a branch out of the block
+-
+-      // If we split a block then the target has already been visited as part of that, if it was
+-      // misaligned the jump will just leave the multiblock, mark it as visited to avoid running
+-      // this code path again and just bail out early.
+-      VisitedBlocks.insert(Target);
++      } else {
++        // An unaligned jump exits the multiblock.
++        Skipped.insert(Target);
++      }
+       return;
+     }
+   }
+
+-  CurrentBlockTargets.insert(Target);
++  // Called only at the last instruction of a retained block. The
++  // minimum pending PC limits the next decode and must be processed first.
++  BlocksToDecode.push_back(Target);
++  std::push_heap(BlocksToDecode.begin(), BlocksToDecode.end(), std::greater<>{});
+   if (Target >= DecodeInst->PC + DecodeInst->InstSize && Target < NextBlockStartAddress) {
+     NextBlockStartAddress = Target;
+   }
+@@ -1645,14 +1652,20 @@
    // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
    bool WantsDataMasks = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache();
 
@@ -30,16 +76,28 @@
 -      VisitedBlocks.emplace(RIPToDecode);
 +      uint64_t RIPToDecode = EntryPoint;
 +      if (!EntryBlock) {
-+        // Both sets use the same allocator. Transfer the work item without
-+        // allocating a second copy of its address.
-+        auto Pending = BlocksToDecode.extract(BlocksToDecode.begin());
-+        RIPToDecode = Pending.value();
-+        VisitedBlocks.insert(std::move(Pending));
++        // A join can be queued by more than one predecessor. Consume
++        // every copy before using the next PC to bound this block.
++        RIPToDecode = BlocksToDecode.front();
++        do {
++          std::pop_heap(BlocksToDecode.begin(), BlocksToDecode.end(), std::greater<>{});
++          BlocksToDecode.pop_back();
++        } while (!BlocksToDecode.empty() && BlocksToDecode.front() == RIPToDecode);
 +      }
 
        auto BlockSuccIt = std::lower_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), RIPToDecode,
                                            [](const auto& a, uint64_t Address) { return a.Entry < Address; });
-@@ -1722,6 +1727,8 @@
+@@ -1661,8 +1674,7 @@
+
+       NextBlockStartAddress = ~0ULL;
+       if (!BlocksToDecode.empty()) {
+-        // We just erased the lowest, the front is then the second lowest
+-        NextBlockStartAddress = *BlocksToDecode.begin();
++        NextBlockStartAddress = BlocksToDecode.front();
+       }
+       if (BlockSuccIt != BlockInfo.Blocks.end() && BlockSuccIt->Entry < NextBlockStartAddress) {
+         NextBlockStartAddress = BlockSuccIt->Entry;
+@@ -1722,6 +1734,8 @@
        LastFieldReadSize = 0;
        BlockIt->BlockStatus = DecodeInstruction(OpAddress);
        if (HitBadRelocation) {
@@ -48,7 +106,31 @@
          BlockInfo.TotalInstructionCount = 0;
          BlockInfo.Blocks = {*BlockIt};
          BlockInfo.EntryPoints.clear();
-@@ -1884,7 +1891,22 @@
+@@ -1825,12 +1839,9 @@
+
+     // NOTE: BlockIt is only valid here in the EraseBlock case
+     if (EraseBlock) {
++      Skipped.insert(BlockIt->Entry);
+       BlockInfo.Blocks.erase(BlockIt);
+-    } else {
+-      BlocksToDecode.merge(CurrentBlockTargets);
+-    }
+-
+-    CurrentBlockTargets.clear();
++    }
+     EntryBlock = false;
+
+     if (Pausing && !BlocksToDecode.empty() && !FinalInstruction) {
+@@ -1861,7 +1872,7 @@
+   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
+   BlockInfo.TotalInstructionCount = 0;
+   BlockInfo.Blocks.clear();
+-  VisitedBlocks.clear();
++  Skipped.clear();
+   // Reset internal state management
+   Paused = false;
+   BlockResume = -1;
+@@ -1884,7 +1895,22 @@
    LOGMAN_THROW_A_FMT(BlockInfo.Is64BitMode == CTX->Config.Is64BitMode, "Expected operating mode to not change at runtime!");
 
    EntryPoint = PC;
@@ -72,7 +154,7 @@
 
    TotalInstructions = 0;
 
-@@ -1904,12 +1926,12 @@
+@@ -1904,12 +1930,16 @@
    DecodedMinAddress = EntryPoint;
    DecodedMaxAddress = EntryPoint;
 
@@ -80,6 +162,10 @@
 -  BlocksToDecode = {PC};
 +  // The first block is implicit. Queue only the discovered successors.
 +  BlocksToDecode.clear();
++  // Do not retain an unusually large heap on every guest thread.
++  if (BlocksToDecode.capacity() > 1024) [[unlikely]] {
++    fextl::vector<uint64_t> {}.swap(BlocksToDecode);
++  }
 
    CurrentCodePage = PC & FEXCore::Utils::FEX_PAGE_MASK;
 
@@ -88,3 +174,17 @@
 
    EntryBlock = true;
    FinalInstruction = false;
+--- a/FEX/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEX/FEXCore/Source/Interface/Core/Frontend.h
+@@ -209,9 +209,8 @@
+   uint64_t NextBlockStartAddress {~0ULL};
+
+   DecodedBlockInformation BlockInfo;
+-  fextl::set<uint64_t> CurrentBlockTargets;
+-  fextl::set<uint64_t> BlocksToDecode;
+-  fextl::set<uint64_t> VisitedBlocks;
++  fextl::vector<uint64_t> BlocksToDecode;
++  fextl::set<uint64_t> Skipped;
+   fextl::set<uint64_t>* ExternalBranches {nullptr};
+
+   const fextl::robin_map<uint32_t, GuestRelocationType>* Relocations {nullptr};

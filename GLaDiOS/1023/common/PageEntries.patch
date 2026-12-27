@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS-specific changes with the Madeira Converter Exception.
+# Upstream and Madeira notices remain in force. See LICENSE-MADEIRA.md.
+
+--- a/FEX/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEX/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -12,6 +12,7 @@
+ #include <FEXCore/fextl/memory_resource.h>
+ #include <FEXCore/fextl/robin_map.h>
+ #include <FEXCore/fextl/robin_set.h>
++#include <FEXCore/fextl/set.h>
+ #include <FEXCore/fextl/vector.h>
+ #include <FEXCore/fextl/memory_resource.h>
+
+@@ -247,6 +248,22 @@
+
+   fextl::map<uint64_t, fextl::vector<uint64_t>> CodePages;
+
++  // Invalidating one page leaves its siblings registered. A repeated
++  // translation can append the same entrypoint sequence many times.
++  // Remove only complete cycles whose full guest addresses match. The
++  // first occurrence of every address and callback order stay intact.
++  [[gnu::noinline]] static void TrimRepeatedTail(fextl::vector<uint64_t>& Refs) {
++    const auto Half = static_cast<std::ptrdiff_t>(Refs.size() / 2);
++    const auto Stop = Refs.rbegin() + Half + 1;
++    const auto Prev = std::find(Refs.rbegin() + 1, Stop, Refs.back());
++    if (Prev == Stop) return;
++
++    // Recover at least a quarter of the slots, or let the vector grow.
++    const auto Period = Prev - Refs.rbegin();
++    const auto Tail = Refs.end() - (Half / Period) * Period;
++    if (std::equal(Tail, Refs.end(), Tail - Period)) Refs.erase(Tail, Refs.end());
++  }
++
+   GuestToHostMap();
+
+   // Adds to Guest -> Host code mapping
+@@ -305,7 +322,19 @@
+     for (auto CurrentPage = Start >> 12, EndPage = (Start + Length - 1) >> 12; CurrentPage <= EndPage; CurrentPage++) {
+       auto& CodePage = CodePages[CurrentPage];
+       rv |= CodePage.empty();
+-      CodePage.insert(CodePage.end(), Addresses.begin(), Addresses.end());
++      if constexpr (std::is_same_v<decltype(Addresses), const fextl::set<uint64_t>&>) {
++        const auto Count = Addresses.size();
++        if (CodePage.size() >= 256 && Count > CodePage.capacity() - CodePage.size()) [[unlikely]] {
++          TrimRepeatedTail(CodePage);
++        }
++
++        // Walk the decoder's tree once. Larger batches need room up front
++        // to avoid multiple reallocations during one traversal.
++        if (Count > CodePage.capacity()) CodePage.reserve(CodePage.size() + Count);
++        for (uint64_t Address : Addresses) CodePage.push_back(Address);
++      } else {
++        CodePage.insert(CodePage.end(), Addresses.begin(), Addresses.end());
++      }
+     }
+
+     return rv;
