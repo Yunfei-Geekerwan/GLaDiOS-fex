@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS changes with the Madeira Converter Exception. See legal/LICENSE-EXCEPTION.md.
+# Preserve upstream FEX and Madeira notices.
+
+--- a/FEX/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -255,12 +255,12 @@
+           // Arm64Emitter.h), so there is no push. The adr stays: it is the known-call marker that
+           // ExitFunctionLink looks for to relink this callsite as a `bl`.
+           if (!Op->CallReturnBlock.IsInvalid()) {
+-            PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
++            PendingCallReturnTargetLabel = ReturnTarget(Op->CallReturnBlock);
+             (void)adr(TMP1, &l_CallReturn);
+           }
+         } else if (!Op->CallReturnBlock.IsInvalid()) {
+           auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+-          PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
++          PendingCallReturnTargetLabel = ReturnTarget(Op->CallReturnBlock);
+           (void)adr(TMP1, &l_CallReturn);
+           stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+         } else {
+@@ -425,11 +425,11 @@
+         // No shadow-stack push in this module; this callsite is a register blr that is never
+         // backpatched, so no marker is needed either.
+         if (!Op->CallReturnBlock.IsInvalid()) {
+-          PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
++          PendingCallReturnTargetLabel = ReturnTarget(Op->CallReturnBlock);
+         }
+       } else if (!Op->CallReturnBlock.IsInvalid()) {
+         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+-        PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
++        PendingCallReturnTargetLabel = ReturnTarget(Op->CallReturnBlock);
+         (void)adr(TMP1, &l_CallReturn);
+         stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
+       } else {
+--- a/FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1052,3 +1052,6 @@
+   JumpTargets.clear();
+-  CallReturnTargets.clear();
++  // Avoid retaining unusually large tables on every guest thread.
++  if (JumpTargets.capacity() > 512 && IR->GetHeader()->BlockCount <= 512) [[unlikely]] {
++    fextl::vector<BlockLabels> {}.swap(JumpTargets);
++  }
+   PendingJumpThunks.clear();
+@@ -1138,4 +1141,4 @@
+     {
+-      const auto Node = IR->GetID(BlockNode);
+-      const auto Target = &JumpTargets[BlockIROp->ID];
++      auto* Labels = &JumpTargets[BlockIROp->ID];
++      const auto Target = &Labels->first;
+
+@@ -1154,3 +1157,3 @@
+
+-        const auto IsReturnTarget = CallReturnTargets.try_emplace(Node).first;
++        const auto IsReturnTarget = Labels;
+         if (PendingTargetLabel) {
+--- a/FEX/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEX/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -96,14 +96,20 @@
+   uint64_t Entry {};
+   CPUBackend::CompiledCode CodeData {};
+
+-  fextl::vector<ARMEmitter::BiDirectionalLabel> JumpTargets;
++  // Use the block ID for both labels. The first is the body, the second
++  // the return entry. Neither can move while references are live.
++  using BlockLabels = std::pair<ARMEmitter::BiDirectionalLabel, ARMEmitter::BiDirectionalLabel>;
++  fextl::vector<BlockLabels> JumpTargets;
+
+   ARMEmitter::BiDirectionalLabel* JumpTarget(IR::OrderedNodeWrapper Node) {
+     auto Block = IR->GetOp<IR::IROp_CodeBlock>(Node);
+-    return &JumpTargets[Block->ID];
+-  }
+-
+-  fextl::map<IR::NodeID, ARMEmitter::BiDirectionalLabel> CallReturnTargets;
++    return &JumpTargets[Block->ID].first;
++  }
++
++  ARMEmitter::BiDirectionalLabel* ReturnTarget(IR::OrderedNodeWrapper Node) {
++    auto Block = IR->GetOp<IR::IROp_CodeBlock>(Node);
++    return &JumpTargets[Block->ID].second;
++  }
+
+   struct PendingJumpThunk {
+     uint64_t CallerAddress;
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -4090,10 +4090,11 @@
+
+ void OpDispatchBuilder::CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks) {
+   Ref PrevCodeBlock {};
++  JumpTargets.reserve(Blocks->size());
+   for (auto& Target : *Blocks) {
+     auto CodeNode = CreateCodeNode(Target.IsEntryPoint, Target.Entry - Entry);
+
+-    JumpTargets.try_emplace(Target.Entry, JumpTargetInfo {CodeNode, false, Target.IsEntryPoint});
++    JumpTargets.add(Target.Entry, JumpTargetInfo {CodeNode, false, Target.IsEntryPoint});
+
+     if (PrevCodeBlock) {
+       LinkCodeBlocks(PrevCodeBlock, CodeNode);
+--- a/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1472,7 +1472,43 @@
+   // FEX convention for CF at the end of blocks: INVERTED.
+   const bool CFInvertedABI {true};
+
+-  fextl::map<uint64_t, JumpTargetInfo> JumpTargets;
++  // Targets are known before translation starts. Keep the decoder's
++  // address order and use a dense table through Finalize. Once building
++  // finishes, only HaveEmitted changes, so find() cannot invalidate a row.
++  struct TargetTable {
++    using Row = std::pair<uint64_t, JumpTargetInfo>;
++    using Iterator = fextl::vector<Row>::iterator;
++    fextl::vector<Row> Rows;
++
++    void clear() {
++      Rows.clear();
++      if (Rows.capacity() > 512) {
++        fextl::vector<Row> {}.swap(Rows);
++      }
++    }
++    void reserve(size_t Count) { Rows.reserve(Count); }
++    Iterator begin() { return Rows.begin(); }
++    Iterator end() { return Rows.end(); }
++
++    Iterator lower_bound(uint64_t Address) {
++      return std::lower_bound(Rows.begin(), Rows.end(), Address, [](const Row& R, uint64_t A) { return R.first < A; });
++    }
++    Iterator find(uint64_t Address) {
++      auto It = lower_bound(Address);
++      return It != end() && It->first == Address ? It : end();
++    }
++    void add(uint64_t Address, JumpTargetInfo Info) {
++      if (Rows.empty() || Rows.back().first < Address) {
++        Rows.emplace_back(Address, Info);
++      } else {
++        // Preserve map::try_emplace semantics for repeated or unordered input.
++        auto It = lower_bound(Address);
++        if (It == end() || It->first != Address) {
++          Rows.emplace(It, Address, Info);
++        }
++      }
++    }
++  } JumpTargets;
+   bool HandledLock {false};
+   bool DecodeFailure {false};
+   bool NeedsBlockEnd {false};
