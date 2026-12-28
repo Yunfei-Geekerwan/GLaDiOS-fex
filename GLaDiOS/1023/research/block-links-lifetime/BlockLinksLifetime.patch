@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS changes with the Madeira Converter Exception. See legal/LICENSE-EXCEPTION.md.
+# Preserve upstream FEX and Madeira notices.
+
+--- a/FEX/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEX/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -105,12 +105,7 @@
+     }
+   };
+
+-  // Use a monotonic buffer resource to allocate both the std::pmr::map and its members.
+-  // This allows us to quickly clear the block link map by clearing the monotonic allocator.
+-  // If we had allocated the block link map without the MBR, then clearing the map would require slowly
+-  // walking each block member and destructing objects.
+-  //
+-  // This makes `BlockLinks` look like a raw pointer that could memory leak, but since it is backed by the MBR, it won't.
++  // The map and its nodes share this arena. Only the owning table releases its pages.
+   fextl::pmr::named_monotonic_page_buffer_resource BlockLinks_mbr;
+   using BlockLinksMapType = std::pmr::map<BlockLinkTag, FEXCore::Context::BlockDelinkerFunc>;
+   fextl::unique_ptr<std::pmr::polymorphic_allocator<std::byte>> BlockLinks_pma;
+@@ -126,6 +121,11 @@
+   fextl::map<uint64_t, fextl::vector<uint64_t>> CodePages;
+
+   GuestToHostMap();
++
++  ~GuestToHostMap() {
++    BlockLinks_pma->delete_object(BlockLinks);
++    BlockLinks_mbr.release();
++  }
+
+   // Adds to Guest -> Host code mapping
+   const BlockEntry& AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode, const LookupCacheWriteLockToken&) {

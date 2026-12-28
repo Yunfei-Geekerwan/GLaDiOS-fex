@@ -1,0 +1,56 @@
+{
+  "archive": "7a91b603eff7871b8a7489ad6649c9c83a8e58c719de99939de9607263fb1f4b",
+  "darwin": {
+    "arm64ec": {
+      "inputs": {
+        "FEX/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp": "e365abb7d46f59001d64fdd9404e0e96b56da4676544cc5f85b2ca93d4c1c72d"
+      },
+      "outputs": {
+        "FEX/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp": "533e958c8a63e1e863156ab0a7c79f1e266d54482a7648ff1f81f2924d37532e"
+      },
+      "series": [
+        "Darwin.patch"
+      ]
+    },
+    "wow64": {
+      "inputs": {
+        "FEX/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp": "da340be82689788ef8f7b65cbb6f97d5e5d034a7f30c749f2c3b67401cc164c8"
+      },
+      "outputs": {
+        "FEX/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp": "da294fbaf9789eda364c917e981f0cd10db0eca5a0907090a0464d563c6edf61"
+      },
+      "series": [
+        "Darwin.patch"
+      ]
+    }
+  },
+  "format": 1,
+  "sha256": {
+    "BlockLinksLifetime.patch": "f6eaa61f3e8faa90f88bea5cf2338a24cc2f2f7428974988608ad974ec5faeca",
+    "Darwin.patch": "d02e54aa1e41648d718f9e545a2fb070060391236980824698f819fc6f812c15"
+  },
+  "targets": {
+    "arm64ec": {
+      "inputs": {
+        "FEX/FEXCore/Source/Interface/Core/LookupCache.h": "181ec09cb6e31a6f90bed3cb8f8a3520d014d37dcfc015487cbea57c604c6950"
+      },
+      "outputs": {
+        "FEX/FEXCore/Source/Interface/Core/LookupCache.h": "328d5a8a475630d24a534e87329ee22516a9055077ea0515a763341abdb446d7"
+      },
+      "series": [
+        "BlockLinksLifetime.patch"
+      ]
+    },
+    "wow64": {
+      "inputs": {
+        "FEX/FEXCore/Source/Interface/Core/LookupCache.h": "c24e6c6586f27d638079279e869d2dae6eeb62dfb0d86b76867af592fd5a6be0"
+      },
+      "outputs": {
+        "FEX/FEXCore/Source/Interface/Core/LookupCache.h": "12653a5ccc7c4f938a725d90f32f6b67420a2e26b7d765a3d9380f3a48fbf993"
+      },
+      "series": [
+        "BlockLinksLifetime.patch"
+      ]
+    }
+  }
+}

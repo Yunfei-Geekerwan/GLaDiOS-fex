@@ -34,6 +34,10 @@ done
 
 研究版各项默认关闭。已有的全局和单游戏设置优先于默认状态。切换前检查已有 `env.GLADIOS_FEX_` 设置，切换后完整重启应用。首次转译和热执行分别比较。要恢复旧实现，改用原标准候选、既有实验输入或模板。
 
+## 单独的共享表回收试验
+
+[块链接页的生命周期](block-links-lifetime/README.md)从两个目标各自的原始 1023 输入出发，使用独立的 `--fex-link-lifetime CHECKOUT`。它不使用上表的增量或运行时开关。清单 SHA-256 为 `9beed3de9e659efcafa42924fae3a44af3fd997575b94d538289ce2da3a910e6`。
+
 ## 来源与许可
 
 沿用 GLaDiOS 1023 标准候选清单 `ddba1fbc3fa494ca18cb7cebc5b65e287771d827f1d1805f15901944688b73f6` 的公共增量。各子目录说明列出差异。保留检出根目录的 [FEX 许可](../../../LICENSE)、[Madeira 许可及例外](../../../LICENSE-MADEIRA.md) 和 BCD 原始声明。补丁头的 `legal/LICENSE-EXCEPTION.md` 指 GLaDiOS 应用仓库的同名文件。GLaDiOS 增量使用 GPL-3.0-or-later 和 Madeira Converter Exception。
