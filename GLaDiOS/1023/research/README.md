@@ -11,15 +11,17 @@
 | [scalar-rip](scalar-rip/README.md) | 在相同标量候选上另加 ARM64EC 相邻读取基址复用 | `1abb4540946f7cd0e2cb1d23e164bce6bab6e29e7c837f2b515ed512c9c87e42` |
 | [vector](vector/README.md) | 单独选择四路符号位提取和完整比较掩码复用 | `5a9cf216fc90035a5a1cbe631eaf31dd8a8fb1469d98632aac01930439c9c263` |
 | [wow64-absolute](wow64-absolute/README.md) | 仅在 WoW64 复用同一块内邻近的绝对读取地址 | `fc387b79a4415d5020b205266e367ab2a0d25dc303230b83db009657f09f32d0` |
+| [scalar-mask](scalar-mask/README.md) | 在标量优化生效时复用低位浮点比较所得掩码 | `6fb84013fa63c60fb30b9da69584d2eb0d4b68ec81199b997ef82ee49139fcad` |
+| [integer](integer/README.md) | 分别选择窄比较、窄读取右移、带移位运算和乘加 | `22a136495f9f0237310d967f1ea758ba3c72312dd8747847f77e7156e738bf8f` |
 
-新增两种候选均从相同的 scalar 输入独立派生，默认开关保持关闭。请先检查配套应用的 `--help` 列出了目标名称。旧版工具仍可读取原有的标量和 RIP 选择。
+各候选从 scalar 输入独立派生。所有运行时开关默认关闭。请先检查配套应用的 `--help` 列出了目标名称。旧版工具仍可读取原有的标量和 RIP 选择。
 
 ## 如何验证
 
 在带有相应清单锁的 GLaDiOS 应用检出中，先按该项目的构建指南准备依赖。将 `RESEARCH_FEX` 设为含有本目录的下游检出根目录，切换至应用检出根目录后执行以下命令。只验证一组时可单独指定对应的 `--variant` 值。
 
 ~~~sh
-for variant in scalar scalar-rip vector wow64-absolute; do
+for variant in scalar scalar-rip vector wow64-absolute scalar-mask integer; do
   python3 -B Tools/Build/device.py --fetch-only --offline --research-fex "$RESEARCH_FEX" --variant "$variant"
   python3 -B Tests/Runtime/Translation/check_compiler.py --research-fex "$RESEARCH_FEX" --variant "$variant"
   python3 -B Tests/Runtime/Translation/check.py --research-fex "$RESEARCH_FEX" --variant "$variant" --wow64
@@ -37,3 +39,5 @@ done
 沿用 GLaDiOS 1023 标准候选清单 `ddba1fbc3fa494ca18cb7cebc5b65e287771d827f1d1805f15901944688b73f6` 的公共增量。各子目录说明列出差异。保留检出根目录的 [FEX 许可](../../../LICENSE)、[Madeira 许可及例外](../../../LICENSE-MADEIRA.md) 和 BCD 原始声明。补丁头的 `legal/LICENSE-EXCEPTION.md` 指 GLaDiOS 应用仓库的同名文件。GLaDiOS 增量使用 GPL-3.0-or-later 和 Madeira Converter Exception。
 
 本目录只供下游审阅。默认依赖的变更仍需维护者完成依赖评审、发布、校验和以及应用锁更新。
+
+新增的两个变体仅在支持其锁定摘要的应用检出中可用。它们在物理寄存器分配后检查实际指令与用途。试用整数候选前，请先阅读[异常恢复的已知差异](integer/README.md#正确性边界)。

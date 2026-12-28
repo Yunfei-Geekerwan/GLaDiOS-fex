@@ -1,0 +1,471 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS changes with the Madeira Converter Exception. See legal/LICENSE-EXCEPTION.md.
+# Preserve upstream FEX and Madeira notices.
+
+--- a/FEX/FEXCore/Source/CMakeLists.txt
++++ b/FEX/FEXCore/Source/CMakeLists.txt
+@@ -301,6 +301,15 @@
+ endfunction()
+
+ AddObject(${PROJECT_NAME}_object)
++# GLaDiOS builds without LTO. Keep the generated opcode properties in
++# reach of the two passes that query them for each SSA instruction.
++set_target_properties(${PROJECT_NAME}_object PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP)
++set_source_files_properties(
++  Interface/IR/IRDumper.cpp
++  Interface/IR/IREmitter.cpp
++  Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++  Interface/IR/Passes/RegisterAllocationPass.cpp
++  PROPERTIES UNITY_GROUP ir_passes)
+ AddLibrary(${PROJECT_NAME} STATIC)
+ AddLibrary(${PROJECT_NAME}_shared SHARED)
+
+--- a/FEX/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEX/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -20,6 +20,7 @@
+ #include <FEXCore/fextl/deque.h>
+ #include <FEXCore/fextl/vector.h>
+
++#include <span>
+ #include <cstdlib> // madeira-bcd: getenv for MADEIRA_FEX_KEEP_DEAD_LOADS
+
+ // Flag bit flags
+@@ -66,8 +67,9 @@
+     return {.Raw = R};
+   }
+
+-  bool Trivial() const {
+-    return Raw == 0;
++  bool ReadOnly() const {
++    // Only the read mask (possibly empty) occupies the low byte.
++    return (Raw >> 8) == 0;
+   }
+
+   unsigned Read() const {
+@@ -101,27 +103,107 @@
+ };
+
+ struct BlockInfo {
+-  fextl::vector<uint32_t> Predecessors;
+-  Ref Node;
++  // Most blocks have at most two predecessors. Preserve edge order and
++  // use the FEX allocator for larger joins. No storage crosses passes.
++  struct Edges {
++    uint32_t Local[2] {};
++    size_t Count {};
++    fextl::vector<uint32_t> Extra;
++    size_t size() const { return Count; }
++    bool empty() const { return !Count; }
++    size_t capacity() const { return Count <= 2 ? 2 : Extra.capacity(); }
++    const uint32_t* data() const { return Count <= 2 ? Local : Extra.data(); }
++    const uint32_t* begin() const { return data(); }
++    const uint32_t* end() const { return data() + Count; }
++    uint32_t operator[](size_t i) const { return data()[i]; }
++    void push_back(uint32_t ID) {
++      if (Count < 2) {
++        Local[Count] = ID;
++      } else {
++        if (Count == 2) {
++          Extra.reserve(4);
++          Extra.assign(Local, Local + 2);
++        }
++        Extra.push_back(ID);
++      }
++      ++Count;
++    }
++  } Predecessors;
++  Ref Node {};
+   uint8_t Flags;
+   bool InWorklist;
+ };
+
++// A small compile-local FIFO saves a full deque page for short graphs.
++// A node can be queued again before its old entry has been popped.
++// Fall back to the original deque also on unexpected growth.
++class BlockWorklist {
++  static constexpr size_t Capacity = 16;
++  uint32_t Items[Capacity];
++  size_t Head {};
++  size_t Count {};
++  fextl::deque<uint32_t> Overflow;
++
++  bool Grow() {
++    if (Count == Capacity) [[unlikely]] {
++      for (size_t i = 0; i < Count; ++i) {
++        Overflow.push_back(Items[(Head + i) % Capacity]);
++      }
++      Count = 0;
++    }
++    return !Overflow.empty();
++  }
++
++public:
++  bool empty() const { return !Count && Overflow.empty(); }
++  size_t size() const { return Count ? Count : Overflow.size(); }
++  uint32_t operator[](size_t Index) const {
++    return Count ? Items[(Head + Index) % Capacity] : Overflow[Index];
++  }
++  void push_back(uint32_t ID) {
++    if (Grow()) {
++      Overflow.push_back(ID);
++    } else {
++      Items[(Head + Count++) % Capacity] = ID;
++    }
++  }
++  void push_front(uint32_t ID) {
++    if (Grow()) {
++      Overflow.push_front(ID);
++    } else {
++      Head = (Head + Capacity - 1) % Capacity;
++      Items[Head] = ID;
++      ++Count;
++    }
++  }
++  uint32_t& back() { return Count ? Items[(Head + Count - 1) % Capacity] : Overflow.back(); }
++  void pop_back() {
++    if (Count) {
++      --Count;
++    } else {
++      Overflow.pop_back();
++    }
++  }
++};
++
+ struct ControlFlowGraph {
+-  fextl::vector<BlockInfo> BlockMap;
++  BlockInfo Small[4] {};
++  fextl::vector<BlockInfo> Large;
++  std::span<BlockInfo> BlockMap;
+   IRListView& IR;
+
+-  void Init(fextl::deque<uint32_t>& Worklist, uint32_t BlockCount) {
+-    BlockMap.resize(BlockCount);
++  void Init(BlockWorklist& Worklist, uint32_t BlockCount) {
++    if (BlockCount <= std::size(Small)) {
++      BlockMap = {Small, BlockCount};
++    } else {
++      Large.resize(BlockCount);
++      BlockMap = Large;
++    }
+
+     for (unsigned ID = 0; ID < BlockCount; ++ID) {
+       // Add the block with conservative flags and already in the worklist.
+-      auto Info = BlockInfo {{}, nullptr, FLAG_ALL, true};
+-
+-      // Add some initial capacity
+-      Info.Predecessors.reserve(2);
+-
+-      BlockMap[ID] = std::move(Info);
++      BlockMap[ID].Flags = FLAG_ALL;
++      BlockMap[ID].InWorklist = true;
+       /* ⛔ ml621: the ml611 AllocWatch registration was REMOVED here. See
+        * AllocWatch.h — it produced 71.9M events / 17.2M slot collisions and its
+        * 512-line drain corrupted the exception record, killing ml620. */
+@@ -157,20 +239,24 @@
+     return Block < BlockMap.size();
+   }
+
++  [[gnu::cold, gnu::noinline]] BlockInfo* BadBlock(uint32_t Block) {
++    ++BadIDs;
++    if (FirstBadID == ~0u) {
++      FirstBadID = Block;
++    }
++    if (BadIDReports++ < 4) {
++      LogMan::Msg::EFmt("[dfe-cfg] ml605 OUT-OF-RANGE block id {} (BlockMap.size()={}) "
++                        "rip=0x{:x} -- returning conservative sentinel instead of "
++                        "dereferencing BlockMap.data()+{}",
++                        Block, BlockMap.size(), IR.GetHeader()->OriginalRIP,
++                        (uint64_t)Block * sizeof(BlockInfo));
++    }
++    return &Sentinel;
++  }
++
+   BlockInfo* Get(uint32_t Block) {
+     if (Block >= BlockMap.size()) [[unlikely]] {
+-      ++BadIDs;
+-      if (FirstBadID == ~0u) {
+-        FirstBadID = Block;
+-      }
+-      if (BadIDReports++ < 4) {
+-        LogMan::Msg::EFmt("[dfe-cfg] ml605 OUT-OF-RANGE block id {} (BlockMap.size()={}) "
+-                          "rip=0x{:x} -- returning conservative sentinel instead of "
+-                          "dereferencing BlockMap.data()+{}",
+-                          Block, BlockMap.size(), IR.GetHeader()->OriginalRIP,
+-                          (uint64_t)Block * sizeof(BlockInfo));
+-      }
+-      return &Sentinel;
++      return BadBlock(Block);
+     }
+     return &BlockMap[Block];
+   }
+@@ -222,7 +308,7 @@
+
+   uint32_t EdgeReports {0};
+
+-  void AddWorklist(fextl::deque<uint32_t>& Worklist, uint32_t Block) {
++  void AddWorklist(BlockWorklist& Worklist, uint32_t Block) {
+     if (!IDValid(Block)) [[unlikely]] {
+       Get(Block); // accounts + reports; never dereferences out of range
+       return;     // skip this edge; the block keeps its conservative flags
+@@ -255,7 +341,7 @@
+   void Run(IREmitter* IREmit) override;
+
+ private:
+-  FlagInfo Classify(IROp_Header* Node);
++  FlagInfo ClassifySpecial(IROp_Header* Node);
+   unsigned FlagsForCondClassType(CondClass Cond);
+   bool EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp);
+   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
+@@ -445,12 +531,7 @@
+   return ret;
+ }();
+
+-FlagInfo DeadFlagCalculationEliminination::Classify(IROp_Header* IROp) {
+-  FlagInfo Info = FlagInfos[IROp->Op];
+-  if (!Info.Special()) {
+-    return Info;
+-  }
+-
++FlagInfo DeadFlagCalculationEliminination::ClassifySpecial(IROp_Header* IROp) {
+   switch (IROp->Op) {
+   case OP_NZCVSELECT:
+   case OP_NZCVSELECTINCREMENT: {
+@@ -567,7 +648,9 @@
+ // be skipped (because it was removed or could not possibly affect flags).
+ bool DeadFlagCalculationEliminination::EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp) {
+   // Can't remove anything used or with side effects.
+-  if (CodeNode->GetUses() > 0 || IR::HasSideEffects(IROp->Op)) {
++  // Both fields are pure lookups in this pass. Avoid a branch on the use count.
++  const uint32_t Side = IR::HasSideEffects(IROp->Op);
++  if ((CodeNode->GetUses() | Side) != 0) {
+     return false;
+   }
+
+@@ -731,9 +814,14 @@
+       // This order is important: instructions that read-modify-write flags
+       // (like adcs) first read flags, then write flags. Since we're iterating
+       // the block backwards, that means we handle the write first.
+-      struct FlagInfo Info = Classify(IROp);
+-
+-      if (!Info.Trivial()) {
++      FlagInfo Info = FlagInfos[IROp->Op];
++      if (Info.Special()) {
++        Info = ClassifySpecial(IROp);
++      }
++
++      if (Info.ReadOnly()) {
++        FlagsRead |= Info.Read();
++      } else {
+         bool Eliminated = false;
+
+         if ((FlagsRead & Info.Write()) == 0) {
+@@ -851,7 +939,7 @@
+   FEXCORE_PROFILE_SCOPED("PassManager::DFE");
+
+   auto CurrentIR = IREmit->ViewIR();
+-  fextl::deque<uint32_t> Worklist;
++  BlockWorklist Worklist;
+
+   // Initialize CFG
+   ControlFlowGraph CFG {.IR = CurrentIR};
+@@ -917,7 +1005,12 @@
+     // pointer that ProcessBlock will actually dereference.
+     uint32_t DupIDs = 0, MissingIDs = 0, NullNodes = 0, BadWorklistIDs = 0;
+     {
+-      fextl::vector<uint8_t> Seen(CFG.BlockMap.size(), 0);
++      uint8_t Small[32] {};
++      fextl::vector<uint8_t> Larger;
++      if (CFG.BlockMap.size() > sizeof(Small)) {
++        Larger.resize(CFG.BlockMap.size());
++      }
++      auto* Seen = Larger.empty() ? Small : Larger.data();
+       for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
+         auto Block = BlockHeader->C<IROp_CodeBlock>();
+         if (CFG.IDValid(Block->ID)) {
+@@ -940,7 +1033,8 @@
+       // ml611: the worklist is a separate container (deque) from BlockMap, so it
+       // can be corrupted independently. Validate every entry now, so a later
+       // failure can be attributed to propagation rather than to gather.
+-      for (uint32_t W : Worklist) {
++      for (size_t i = 0; i < Worklist.size(); ++i) {
++        const uint32_t W = Worklist[i];
+         if (!CFG.IDValid(W)) {
+           ++BadWorklistIDs;
+         }
+--- a/FEX/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
++++ b/FEX/FEXCore/Source/Interface/IR/Passes/RegisterAllocationPass.cpp
+@@ -26,7 +26,7 @@
+ namespace {
+   struct RegisterClassData {
+     uint32_t Available;
+-    uint32_t Count;
++    uint32_t Count {}; // Unregistered classes have no available registers.
+
+     // If bit R of Available is 0, then RegToSSA[R] is the node currently
+     // allocated to R. Else, RegToSSA[R] is UNDEFINED, no need to clear this
+@@ -73,11 +73,13 @@
+   IRListView* IR {};
+   const FEXCore::CPUIDEmu* CPUID {};
+
+-  // Map of nodes to their preferred register, to coalesce load/store reg.
+-  fextl::vector<PhysicalRegister> PreferredReg;
+-
+-  // Map of assigned registers. Does not grow beyond the initial set.
+-  fextl::vector<PhysicalRegister> SSAToReg;
++  // Temporary state indexed by the original SSA node number.
++  struct RegState {
++    PhysicalRegister Preferred {PhysicalRegister::Invalid()};
++    PhysicalRegister Assigned {PhysicalRegister::Invalid()};
++  };
++  static_assert(sizeof(RegState) == 2);
++  fextl::vector<RegState> States;
+
+   // Maps defs to their assigned spill slot + 1, or 0 if not spilled.
+   fextl::vector<unsigned> SpillSlots;
+@@ -141,9 +143,9 @@
+
+   bool IsInRegisterFile(Ref Node) const {
+     auto ID = IR->GetID(Node).Value;
+-    LOGMAN_THROW_A_FMT(ID < SSAToReg.size(), "Only old nodes looked up");
+-
+-    const PhysicalRegister Reg = SSAToReg[ID];
++    LOGMAN_THROW_A_FMT(ID < States.size(), "Only old nodes looked up");
++
++    const PhysicalRegister Reg = States[ID].Assigned;
+     const RegisterClassData* Class = GetClass(Reg);
+
+     return (Class->Available & GetRegBits(Reg)) == 0 && Class->RegToSSA[Reg.Reg] == Node;
+@@ -172,7 +174,7 @@
+         auto V = I->Args[s];
+         V.ClearKill();
+
+-        if (IsValidArg(V) && SSAToReg[V.ID().Value] == Reg) {
++        if (IsValidArg(V) && States[V.ID().Value].Assigned == Reg) {
+           return true;
+         }
+       }
+@@ -294,7 +296,7 @@
+
+     foreach_bit(i, Allocated) {
+       Ref Node = Class->RegToSSA[i];
+-      auto Reg = SSAToReg[IR->GetID(Node).Value];
++      auto Reg = States[IR->GetID(Node).Value].Assigned;
+
+       LOGMAN_THROW_A_FMT(Node != nullptr, "Invariant3");
+       LOGMAN_THROW_A_FMT(Reg.Reg == i, "Invariant4");
+@@ -319,7 +321,7 @@
+
+     LOGMAN_THROW_A_FMT(Candidate != nullptr, "must've found something..");
+
+-    PhysicalRegister Reg = SSAToReg[IR->GetID(Candidate).Value];
++    PhysicalRegister Reg = States[IR->GetID(Candidate).Value].Assigned;
+     LOGMAN_THROW_A_FMT(Reg.Reg == BestReg, "Invariant6");
+
+     IROp_Header* Header = IR->GetOp<IROp_Header>(Candidate);
+@@ -356,8 +358,8 @@
+     Class->RegToSSA[Reg.Reg] = Node;
+
+     uint32_t Index = IR->GetID(Node).Value;
+-    if (Index < SSAToReg.size()) {
+-      SSAToReg[Index] = Reg;
++    if (Index < States.size()) {
++      States[Index].Assigned = Reg;
+     }
+   }
+
+@@ -375,12 +377,12 @@
+   }
+
+   // Assign a register for a given Node, spilling if necessary.
+-  void AssignReg(IROp_Header* IROp, IROp_CodeBlock* Block, Ref CodeNode, IROp_Header* Pivot) {
++  [[clang::always_inline]] void AssignReg(IROp_Header* IROp, IROp_CodeBlock* Block, Ref CodeNode, IROp_Header* Pivot) {
+     const uint32_t Node = IR->GetID(CodeNode).Value;
+
+     // Prioritize preferred registers.
+-    if (Node < PreferredReg.size()) {
+-      if (PhysicalRegister Reg = PreferredReg[Node]; !Reg.IsInvalid()) {
++    if (Node < States.size()) {
++      if (PhysicalRegister Reg = States[Node].Preferred; !Reg.IsInvalid()) {
+         RegisterClassData* Class = GetClass(Reg);
+         uint32_t RegBits = GetRegBits(Reg);
+
+@@ -481,7 +483,7 @@
+   return IROp->Op == OP_CONSTANT && IROp->C<IROp_Constant>()->Constant == 0;
+ }
+
+-bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp) {
++[[clang::always_inline]] inline bool ConstrainedRAPass::TryPostRAMerge(Ref LastNode, Ref CodeNode, IROp_Header* IROp) {
+   auto LastOp = IR->GetOp<IROp_Header>(LastNode);
+
+   if (IROp->Op == OP_PUSH && LastOp->Op == OP_PUSH) {
+@@ -559,8 +561,7 @@
+   auto IR_ = IREmit->ViewIR();
+   IR = &IR_;
+
+-  PreferredReg.resize(IR->GetSSACount(), PhysicalRegister::Invalid());
+-  SSAToReg.resize(IR->GetSSACount(), PhysicalRegister::Invalid());
++  States.resize(IR->GetSSACount());
+   Seen.resize(IR->GetSSACount(), false);
+
+   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+@@ -619,31 +620,24 @@
+         auto [CodeNode, IROp] = CodeLast();
+         // End of iteration gunk
+
+-        // Record preferred registers for SRA. We also record the Node accessing
+-        // each register, used below. Since we initialized Class->Available,
+-        // RegToSSA is otherwise undefined so we can stash our temps there.
++        // Record the SSA value of the nearest access. DecodeSRANode
++        // ignores kill bits added on this walk. All registers are still
++        // available, so the forward pass can reuse RegToSSA normally.
+         if (auto Node = DecodeSRANode(IROp, CodeNode); Node != nullptr) {
+           auto Reg = DecodeSRAReg(IROp, CodeNode);
+
+-          PreferredReg[IR->GetID(Node).Value] = Reg;
+-          GetClass(Reg)->RegToSSA[Reg.Reg] = CodeNode;
++          States[IR->GetID(Node).Value].Preferred = Reg;
++          GetClass(Reg)->RegToSSA[Reg.Reg] = Node;
+         }
+
+         // Coalescing an SRA store is equivalent to hoisting the store,
+         // implying write-after-write and read-after-write hazards. We can only
+         // coalesce if there is no intervening load/store.
+         //
+-        // Since we're walking backwards, RegToSSA tracks
+-        // the first load/store after CodeNode. That first instruction is the
+-        // store in question iff there is no intervening load/store.
+-        //
+-        // Reset PreferredReg if that is not the case, ensuring SRA correctness.
+-        if (auto Reg = PreferredReg[IR->GetID(CodeNode).Value]; !Reg.IsInvalid()) {
+-          auto Node = GetClass(Reg)->RegToSSA[Reg.Reg];
+-          IROp_Header* Header = IR->GetOp<IROp_Header>(Node);
+-
+-          if (CodeNode != DecodeSRANode(Header, Node)) {
+-            PreferredReg[IR->GetID(CodeNode).Value] = PhysicalRegister::Invalid();
++        // A different value at the next access prevents coalescing.
++        if (auto Reg = States[IR->GetID(CodeNode).Value].Preferred; !Reg.IsInvalid()) {
++          if (CodeNode != GetClass(Reg)->RegToSSA[Reg.Reg]) {
++            States[IR->GetID(CodeNode).Value].Preferred = PhysicalRegister::Invalid();
+           }
+         }
+
+@@ -760,7 +754,7 @@
+         IROp->Args[s].ClearKill();
+         Ref Node = IR->GetNode(IROp->Args[s]);
+         auto ID = IR->GetID(Node).Value;
+-        auto Reg = SSAToReg[ID];
++        auto Reg = States[ID].Assigned;
+
+         if (!Reg.IsInvalid()) {
+           if (Kill) {
+@@ -794,8 +788,7 @@
+     }
+   }
+
+-  PreferredReg.clear();
+-  SSAToReg.clear();
++  States.clear();
+   SpillSlots.clear();
+   NextUses.clear();
+   Seen.clear();

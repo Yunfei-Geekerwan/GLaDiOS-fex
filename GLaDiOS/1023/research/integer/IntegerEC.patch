@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 GeekerwanLab
+# GLaDiOS changes with the Madeira Converter Exception. See legal/LICENSE-EXCEPTION.md.
+# Preserve upstream FEX and Madeira notices.
+
+--- a/FEX/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEX/FEXCore/Source/Interface/Core/Core.cpp
+@@ -916,6 +916,36 @@
+ extern "C" void FEX_MadeiraIRCapClear();
+ extern "C" uint64_t FEX_MadeiraIRCapCurrentRIP();
+
++uint8_t ContextImpl::EligibleTrials(FEXCore::Core::InternalThreadState* Thread, bool RecheckPages) {
++  const uint8_t Requested = (HostFeatures.FoldNarrowCompare ? IR::IREmitter::NarrowCompare : 0) |
++                            (HostFeatures.FoldNarrowShift ? IR::IREmitter::NarrowShift : 0) |
++                            (HostFeatures.FoldShiftALU ? IR::IREmitter::ShiftALU : 0) |
++                            (HostFeatures.FoldProductALU ? IR::IREmitter::ProductALU : 0);
++  if (!Requested || HostFeatures.SupportsSVE() || Config.GdbServer() || Config.GDBSymbols() || Config.SingleStepConfig() ||
++      Config.MaxInstPerBlock() == 1 || FEX_MadeiraIRCapTarget || !Thread->CurrentFrame ||
++      Thread->CurrentFrame->State.Dr7 || Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC] ||
++      Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || FEXCore::Utils::WritePriorityMutex::IosUnpublishedCompileActive() ||
++      CodeMapWriter || DiskCache.IsReadingDiskCache() || DiskCache.IsWritingDiskCache() ||
++      FEXCore::Config::Get_DISKCACHE() || FEXCore::Config::Get_ENABLECODECACHINGWIP() || RequiresRelocatableConstants()) {
++    return 0;
++  }
++  const auto* Info = Thread->FrontendDecoder->GetDecodedBlockInfo();
++  if (!Info->Is64BitMode || Info->TotalInstructionCount < 2 ||
++      std::any_of(Info->Blocks.begin(), Info->Blocks.end(), [](const auto& B) { return B.ForceFullSMCDetection; })) {
++    return 0;
++  }
++  // Decode already checked the original pages. Reuse only the decoder-owned
++  // page list here, never the released instruction buffer.
++  if (RecheckPages && Config.SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK && SyscallHandler) {
++    for (auto Page : Info->CodePages) {
++      if (SyscallHandler->IsHotSMCCodePage(Page)) {
++        return 0;
++      }
++    }
++  }
++  return Requested;
++}
++
+ ContextImpl::GenerateIRResult
+ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, bool ExtendedDebugInfo, uint64_t MaxInst) {
+   FEXCORE_PROFILE_SCOPED("GenerateIR");
+@@ -947,6 +977,7 @@
+     return {};
+   }
+
++  Thread->OpDispatcher->SetTrialMask(0);
+   if (!Thread->OpDispatcher->ResetWorkingList()) {   // pool-alloc-null-v1 madeira-bcd
+     // The IR buffer could not be allocated (the FEX address band is full and nothing idle was left to take back): no block is compiled;
+     // CompileBlock returns 0 and the guest gets its fault at its own RIP, instead of the emitter writing through NULL.
+@@ -999,6 +1030,11 @@
+           break;
+         }
+       }
++    }
++
++    // A custom handler never enters this ordinary decode branch.
++    if (!ExtendedDebugInfo && MaxInst != 1 && !HotSMCBlock) {
++      Thread->OpDispatcher->SetTrialMask(EligibleTrials(Thread, false));
+     }
+
+ #ifdef ZYDIS_DISASSEMBLER
+--- a/FEX/FEXCore/include/FEXCore/Core/HostFeatures.h
++++ b/FEX/FEXCore/include/FEXCore/Core/HostFeatures.h
+@@ -129,7 +129,12 @@
+   uint32_t FoldLEA           : 1 {}; // [42]
+   uint32_t FoldBranchMoves   : 1 {}; // [43]
+   uint32_t FoldSetCC         : 1 {}; // [44]
+-  uint32_t pad               : 19 {}; // [63:45]
++  uint32_t reservedBeforeTrial : 9 {}; // [53:45]
++  uint32_t FoldNarrowCompare   : 1 {}; // [54]
++  uint32_t FoldNarrowShift     : 1 {}; // [55]
++  uint32_t FoldShiftALU        : 1 {}; // [56]
++  uint32_t FoldProductALU      : 1 {}; // [57]
++  uint32_t pad                 : 6 {}; // [63:58]
+
+   // This affects codegen, but it isn't machine state
+   ProcessFeaturesHash ProcessFeatures {};
